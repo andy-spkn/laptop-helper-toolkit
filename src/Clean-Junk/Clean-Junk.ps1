@@ -1,0 +1,298 @@
+﻿# Clean-Junk.ps1 - version 2026-12-07.1
+# Removes Windows junk from drive C: (ASUS TUF A17), what is safe to remove without asking each time:
+#   - temporary files of the user (%TEMP%) and of Windows (C:\Windows\Temp);
+#   - unpacked driver installers: C:\AMD, C:\NVIDIA, C:\ProgramData\NVIDIA Corporation\Downloader;
+#   - the Delivery Optimization cache (pieces of Windows updates kept to share them);
+#   - downloaded iPhone/iPad firmware (.ipsw) of iTunes - NOT the iPhone backup;
+#   - off by default: shader caches of the video cards (games may stutter on the first runs after it)
+#     and the Recycle Bin.
+# Never touched: Downloads, driver packages (DriverStore: rolling a driver back needs them), the iPhone
+# backup (MobileSync\Backup), hiberfil.sys, pagefile.sys, WinSxS (only through -Components: DISM).
+# Files younger than MinAgeHours are left (a program may be using them right now), files that are open
+# are skipped; links (junctions, symlinks) are never followed or removed.
+#
+#   (no keys)    removes, shows what was freed and writes the log
+#   -Preview     only counts what would be freed, removes nothing
+#   -Components  DISM /StartComponentCleanup: old Windows components after updates (10-20 min).
+#                Without /ResetBase: installed updates can still be uninstalled
+# Started from the menu of Laptop Helper Toolkit ("Очистка мусора"), which runs it with admin rights; the settings
+# below are changed there too. Without admin rights C:\Windows\Temp, the driver installers and the
+# Delivery Optimization cache are skipped.
+# Log: the one log of the utility, Logs\Laptop-Helper-Toolkit.log in its main folder, lines [Очистка].
+# Settings: settings.psd1 in the module folder (the defaults are below).
+# Windows PowerShell 5.1.
+#
+# 2026-12-05.3: -Components fell with "Cannot convert ... to type System.Int32" after DISM had freed
+#   more than 2 GB: [Math]::Max(0, ...) took the Int32 overload. Now Get-SpaceGain (Int64)
+
+param([switch]$Preview, [switch]$Components)
+
+$ErrorActionPreference = 'Stop'
+$Version = '2026-12-07.1'
+
+# Defaults; settings.psd1 in the module folder overrides them
+$DefaultSettings = @{
+    MinAgeHours       = 1        # files younger than this are left alone (0: all that are not open)
+    UserTemp          = $true    # %TEMP%
+    WindowsTemp       = $true    # C:\Windows\Temp
+    DriverInstallers  = $true    # C:\AMD, C:\NVIDIA, NVIDIA Downloader
+    DeliveryCache     = $true    # Delivery Optimization cache
+    IPhoneFirmware    = $true    # .ipsw downloaded by iTunes (not the backup)
+    ShaderCache       = $false   # DirectX/OpenGL shader caches of NVIDIA, AMD and Windows
+    RecycleBin        = $false   # empties the Recycle Bin
+}
+
+# The one log of the utility: Logs in its main folder (the folder above this module's); where that can
+# not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)
+$LogDir = $env:LOCALAPPDATA
+if ($PSScriptRoot) {
+    try { $LogDir = (New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path $PSScriptRoot) 'Logs')).FullName } catch { }
+}
+$LogFile = Join-Path $LogDir 'Laptop-Helper-Toolkit.log'
+
+# Appends a line to the one log. The utility and its other modules write there too, and the reports
+# rewrite it in time order: a busy file is tried again for up to 3 s. $true if written
+function Add-UtilityLogLine([string]$Line, [string]$Path = $LogFile) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes("$Line`r`n")
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            $fs = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            try {
+                if ($fs.Length -eq 0) { $fs.Write([byte[]](0xEF, 0xBB, 0xBF), 0, 3) }   # UTF-8 with BOM, as the utility writes it
+                $fs.Write($bytes, 0, $bytes.Length)
+            } finally { $fs.Dispose() }
+            return $true
+        } catch [IO.IOException] { Start-Sleep -Milliseconds 100 }
+        catch { return $false }
+    }
+    $false
+}
+
+# A line of the cleanup in the one log; if it can not be written there, %LOCALAPPDATA%\Laptop-Helper-Toolkit.log
+function Write-JunkLog([string]$Text) {
+    $line = '{0:yyyy-MM-dd HH:mm:ss}  [Очистка] {1}' -f (Get-Date), $Text
+    if (Add-UtilityLogLine $line) { return }
+    $script:LogFile = Join-Path $env:LOCALAPPDATA 'Laptop-Helper-Toolkit.log'
+    [void](Add-UtilityLogLine $line)
+}
+
+# Settings: settings.psd1 next to this file (the utility changes it from its menu). A value that is
+# missing there or is of another kind than its default keeps the default; a file that can not be
+# read leaves all defaults. Returns @{ Values; Note } (Note: what went wrong, for the log)
+function Read-ModuleSettings([hashtable]$Defaults) {
+    $values = @{} + $Defaults
+    $file = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'settings.psd1' } else { $null }
+    if (-not $file -or -not [IO.File]::Exists($file)) { return @{ Values = $values; Note = 'settings.psd1 не найден, взяты значения по умолчанию' } }
+    try { $data = Import-PowerShellDataFile -Path $file }
+    catch { return @{ Values = $values; Note = "settings.psd1 не читается, взяты значения по умолчанию: $_" } }
+    $skipped = @()
+    foreach ($k in @($Defaults.Keys)) {
+        if (-not $data.ContainsKey($k)) { $skipped += $k; continue }
+        $v = $data[$k]; $d = $Defaults[$k]
+        $same = ($d -is [bool] -and $v -is [bool]) -or ($d -is [int] -and $v -is [int]) -or
+            ($d -is [string] -and $v -is [string]) -or ($d -is [hashtable] -and $v -is [hashtable])
+        if ($same) { $values[$k] = $v } else { $skipped += $k }
+    }
+    $note = if ($skipped.Count) { "settings.psd1: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
+    @{ Values = $values; Note = $note }
+}
+
+$SettingsRead = Read-ModuleSettings $DefaultSettings
+$Settings = $SettingsRead.Values
+
+function Test-Elevated {
+    ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# 1536 -> '1,5 КБ'; sizes as Explorer shows them (1 KB = 1024 bytes)
+function Format-Size([double]$Bytes) {
+    $ru = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
+    if ($Bytes -ge 1GB) { return ($Bytes / 1GB).ToString('0.##', $ru) + ' ГБ' }
+    if ($Bytes -ge 1MB) { return ($Bytes / 1MB).ToString('0.#', $ru) + ' МБ' }
+    if ($Bytes -ge 1KB) { return ($Bytes / 1KB).ToString('0', $ru) + ' КБ' }
+    "$([int64]$Bytes) Б"
+}
+
+# Free space gained between two readings of the drive; never below 0 (other programs may write to C:
+# meanwhile). Int64 on purpose: [Math]::Max(0, ...) with a plain 0 takes the Int32 overload and fails
+# on more than 2 GB
+function Get-SpaceGain([int64]$Before, [int64]$After) { [Math]::Max([int64]0, $After - $Before) }
+
+function Test-Link([IO.FileSystemInfo]$Item) { [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
+
+# What to clean: @{ Key; Name; Paths; Admin; Kind = files | delivery | recycle }
+function Get-Targets {
+    $local = $env:LOCALAPPDATA
+    $j = { param($a, $b) Join-Path $a $b }   # Join-Path in 5.1 takes two parts
+    $itunes = & $j $env:APPDATA 'Apple Computer\iTunes'
+    $firmware = @((& $j $itunes 'iPhone Software Updates'), (& $j $itunes 'iPad Software Updates'))
+    foreach ($pkg in @(Get-ChildItem -LiteralPath (& $j $local 'Packages') -Filter 'AppleInc.*' -Directory -ErrorAction SilentlyContinue)) {
+        $firmware += & $j $pkg.FullName 'LocalCache\Roaming\Apple Computer\iTunes\iPhone Software Updates'
+    }
+    @(
+        @{ Key = 'UserTemp'; Name = 'Временные файлы (%TEMP%)'; Paths = @($env:TEMP); Admin = $false; Kind = 'files' }
+        @{ Key = 'WindowsTemp'; Name = 'Временные файлы Windows'; Paths = @(& $j $env:windir 'Temp'); Admin = $true; Kind = 'files' }
+        @{ Key = 'DriverInstallers'; Name = 'Установщики драйверов AMD и NVIDIA'; Admin = $true; Kind = 'files'
+           Paths = @((& $j $env:SystemDrive 'AMD'), (& $j $env:SystemDrive 'NVIDIA'), (& $j $env:ProgramData 'NVIDIA Corporation\Downloader')) }
+        @{ Key = 'DeliveryCache'; Name = 'Кэш оптимизации доставки обновлений'; Admin = $true; Kind = 'delivery'
+           Paths = @(& $j $env:windir 'ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache') }
+        @{ Key = 'IPhoneFirmware'; Name = 'Прошивки iPhone/iPad (.ipsw)'; Paths = $firmware; Admin = $false; Kind = 'files' }
+        @{ Key = 'ShaderCache'; Name = 'Кэши шейдеров видеокарт'; Admin = $false; Kind = 'files'
+           Paths = @('NVIDIA\DXCache', 'NVIDIA\GLCache', 'AMD\DxCache', 'AMD\DxcCache', 'AMD\GLCache', 'AMD\VkCache', 'D3DSCache' | ForEach-Object { & $j $local $_ }) }
+        @{ Key = 'RecycleBin'; Name = 'Корзина'; Paths = @(); Admin = $false; Kind = 'recycle' }
+    )
+}
+
+# Files under a folder that are older than $Cutoff; links are not followed (a junction in %TEMP% could
+# point at anything). Returns @{ Files; Dirs } (Dirs deepest first, for removing the empty ones)
+function Get-JunkItems([string]$Root, [DateTime]$Cutoff) {
+    $files = New-Object System.Collections.Generic.List[IO.FileInfo]
+    $dirs = New-Object System.Collections.Generic.List[IO.DirectoryInfo]
+    $rootInfo = [IO.DirectoryInfo]::new($Root)
+    if (-not $rootInfo.Exists -or (Test-Link $rootInfo)) { return @{ Files = $files; Dirs = $dirs } }
+    $stack = New-Object System.Collections.Generic.Stack[IO.DirectoryInfo]
+    $stack.Push($rootInfo)
+    while ($stack.Count) {
+        $dir = $stack.Pop()
+        try { $children = @($dir.EnumerateFileSystemInfos()) } catch { continue }   # no access
+        foreach ($c in $children) {
+            if (Test-Link $c) { continue }
+            if ($c -is [IO.DirectoryInfo]) { $dirs.Add($c); $stack.Push($c) }
+            elseif ($c.LastWriteTime -lt $Cutoff -and $c.CreationTime -lt $Cutoff) { $files.Add($c) }
+        }
+    }
+    $dirs.Reverse()   # pushed parents first: reversed, children come before their parents
+    @{ Files = $files; Dirs = $dirs }
+}
+
+# Removes old files under the folders (or only counts them): @{ Found; Freed; Count; Skipped }
+function Clear-Folders([string[]]$Paths, [DateTime]$Cutoff, [bool]$Count) {
+    $r = @{ Found = [int64]0; Freed = [int64]0; Count = 0; Skipped = 0 }
+    foreach ($root in @($Paths)) {
+        if (-not $root) { continue }
+        $items = Get-JunkItems $root $Cutoff
+        foreach ($f in $items.Files) {
+            $size = [int64]$f.Length
+            $r.Found += $size
+            if ($Count) { continue }
+            try {
+                if ($f.IsReadOnly) { $f.IsReadOnly = $false }
+                $f.Delete()
+                $r.Freed += $size; $r.Count++
+            } catch { $r.Skipped++ }   # open in a program, or no access
+        }
+        if ($Count) { continue }
+        foreach ($d in $items.Dirs) {
+            try {
+                $d.Refresh()
+                if ($d.Exists -and $d.CreationTime -lt $Cutoff -and -not @($d.EnumerateFileSystemInfos()).Count) { $d.Delete() }
+            } catch { }
+        }
+    }
+    $r
+}
+
+function Get-FolderSize([string[]]$Paths) {
+    $sum = [int64]0
+    foreach ($p in @($Paths)) { foreach ($f in (Get-JunkItems $p ([DateTime]::MaxValue)).Files) { $sum += $f.Length } }
+    $sum
+}
+
+# Size of the Recycle Bin of this user (Shell: the bins of all drives)
+function Get-RecycleBinSize {
+    try {
+        $bin = (New-Object -ComObject Shell.Application).Namespace(10)
+        $sum = [int64]0
+        foreach ($i in @($bin.Items())) { $sum += [int64]$i.Size }
+        return $sum
+    } catch { return [int64]0 }
+}
+
+function Get-FreeSpace { try { [int64](Get-PSDrive ($env:SystemDrive.TrimEnd(':'))).Free } catch { [int64]0 } }
+
+# One target: @{ Name; Found; Freed; Skipped; Note }
+function Invoke-Target($T, [DateTime]$Cutoff, [bool]$Count, [bool]$Elevated) {
+    $res = @{ Name = $T.Name; Found = [int64]0; Freed = [int64]0; Skipped = 0; Note = '' }
+    if ($T.Admin -and -not $Elevated) { $res.Note = 'пропущено: нужны права администратора'; return $res }
+    switch ($T.Kind) {
+        'files' {
+            $r = Clear-Folders $T.Paths $Cutoff $Count
+            $res.Found = $r.Found; $res.Freed = $r.Freed; $res.Skipped = $r.Skipped
+            if ($r.Skipped) { $res.Note = "занято или нет доступа: $($r.Skipped) файл(ов)" }
+        }
+        'delivery' {
+            $res.Found = Get-FolderSize $T.Paths
+            if (-not $Count -and $res.Found) {
+                try {
+                    Delete-DeliveryOptimizationCache -Force -ErrorAction Stop
+                    $res.Freed = $res.Found - (Get-FolderSize $T.Paths)
+                } catch { $res.Note = "не удалось: $($_.Exception.Message)" }
+            }
+        }
+        'recycle' {
+            $res.Found = Get-RecycleBinSize
+            if (-not $Count -and $res.Found) {
+                try { Clear-RecycleBin -Force -ErrorAction Stop; $res.Freed = $res.Found } catch { $res.Note = "не удалось: $($_.Exception.Message)" }
+            }
+        }
+    }
+    $res
+}
+
+function Invoke-Cleanup([bool]$Count) {
+    $elevated = Test-Elevated
+    $cutoff = (Get-Date).AddHours(-[double]$Settings.MinAgeHours)
+    $before = Get-FreeSpace
+    $results = @()
+    foreach ($t in Get-Targets) {
+        if (-not $Settings[$t.Key]) { continue }
+        Write-Host "  $($t.Name)..." -NoNewline
+        $r = Invoke-Target $t $cutoff $Count $elevated
+        $shown = if ($Count) { Format-Size $r.Found } else { Format-Size $r.Freed }
+        Write-Host " $shown$(if ($r.Note) { " ($($r.Note))" })"
+        $results += $r
+    }
+    $total = [int64]0
+    foreach ($r in $results) { $total += $(if ($Count) { $r.Found } else { $r.Freed }) }
+    @{ Results = $results; Total = $total; Before = $before; After = (Get-FreeSpace); Elevated = $elevated }
+}
+
+# ---------- start (the tests load the file up to this line) ----------
+
+try {
+    $Host.UI.RawUI.WindowTitle = 'Очистка мусора'
+    if ($Components) {
+        Write-Host 'Очистка старых компонентов Windows (DISM). Обычно 10-20 минут, окно не закрывайте.' -ForegroundColor Cyan
+        if (-not (Test-Elevated)) { throw 'нужны права администратора (запустите из меню утилиты или из «Терминала (Администратор)»)' }
+        $before = Get-FreeSpace
+        Write-JunkLog 'DISM: очистка старых компонентов Windows запущена'
+        & "$env:windir\System32\Dism.exe" /Online /Cleanup-Image /StartComponentCleanup
+        $code = $LASTEXITCODE
+        $freed = Get-SpaceGain $before (Get-FreeSpace)
+        Write-JunkLog "DISM: завершено, код $code, освобождено $(Format-Size $freed)"
+        Write-Host ''
+        if ($code -eq 0) { Write-Host "Готово. Освобождено: $(Format-Size $freed)" -ForegroundColor Green }
+        else { Write-Host "DISM завершился с кодом $code (подробности: C:\Windows\Logs\DISM\dism.log)" -ForegroundColor Yellow }
+    } else {
+        $title = if ($Preview) { 'Сколько можно освободить (ничего не удаляется):' } else { 'Очистка мусора:' }
+        Write-Host $title -ForegroundColor Cyan
+        Write-Host "  файлы моложе $($Settings.MinAgeHours) ч и открытые в программах не трогаются" -ForegroundColor DarkGray
+        if ($SettingsRead.Note) { Write-Host "  $($SettingsRead.Note)" -ForegroundColor Yellow; Write-JunkLog $SettingsRead.Note }
+        $s = Invoke-Cleanup ([bool]$Preview)
+        Write-Host ''
+        if ($Preview) {
+            Write-Host "Можно освободить: $(Format-Size $s.Total). Свободно на ${env:SystemDrive} $(Format-Size $s.After)" -ForegroundColor Green
+            Write-JunkLog "Подсчёт: можно освободить $(Format-Size $s.Total)"
+        } else {
+            Write-Host "Освобождено: $(Format-Size $s.Total). Свободно на ${env:SystemDrive} $(Format-Size $s.Before) -> $(Format-Size $s.After)" -ForegroundColor Green
+            $parts = @($s.Results | ForEach-Object { "$($_.Name) $(Format-Size $_.Freed)$(if ($_.Note) { " ($($_.Note))" })" })
+            Write-JunkLog "Очищено $(Format-Size $s.Total): $($parts -join '; ')"
+        }
+        if (-not $s.Elevated) { Write-Host 'Без прав администратора часть пунктов пропущена.' -ForegroundColor Yellow }
+    }
+} catch {
+    Write-JunkLog "ОШИБКА: $_"
+    Write-Host "Ошибка: $_" -ForegroundColor Red
+}
+Write-Host ''
+Read-Host 'Нажмите Enter, чтобы закрыть окно' | Out-Null

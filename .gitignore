@@ -1,0 +1,6 @@
+# Created by the utility on the user's computer: personal settings and logs
+settings.psd1
+*.bak
+Logs/
+*.log
+*.state

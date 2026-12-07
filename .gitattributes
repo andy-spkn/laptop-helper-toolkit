@@ -1,0 +1,3 @@
+# Windows PowerShell 5.1 needs the scripts as UTF-8 with BOM (Cyrillic text) and CRLF.
+# Stored byte for byte, so "Download ZIP" gives files that run as they are.
+*.ps1 -text

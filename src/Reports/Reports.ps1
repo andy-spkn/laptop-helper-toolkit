@@ -1,0 +1,356 @@
+﻿# Reports.ps1 - version 2026-12-07.1
+# Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
+# writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
+# laptop:
+#   [Сбой]        reset without a normal shutdown (Kernel-Power 41, with the blue screen code if there
+#                 was one), unexpected shutdown (EventLog 6008), out of memory (Resource-Exhaustion 2004),
+#                 a new memory dump, WER LiveKernelEvent/BlueScreen reports (each signature only once:
+#                 Windows re-sends its old unsent queue many times a day)
+#   [Синий экран] BugCheck 1001
+#   [Железо] [Видео] [Диск] [USB]  WHEA, video driver resets (Display 4101, nvlddmkm, amdkmdag),
+#                 NVMe/disk/NTFS errors (stornvme, storahci, disk, Ntfs), USB controller errors
+#   [Bluetooth] [Wi-Fi]  errors of the MediaTek MT7921 adapters (BTHUSB, mtk*), Wi-Fi connects and
+#                 disconnects (WLAN-AutoConfig 8001-8003)
+#   [Питание]     on charger / on battery, sleep and wake (with the wake source), Windows start and
+#                 shutdown, a shutdown or restart asked by a program (User32 1074)
+#   [Программа]   crashes and hangs of programs (Application Error 1000, Application Hang 1002)
+# The same event repeated in a row is one line ("×12, до 14:05:10"). Lines are kept in time order;
+# lines older than KeepDays days are removed.
+#
+# Module folder: C:\Program Files\Laptop Helper Toolkit\Reports - this file and settings.psd1 (what to
+# collect; changed from the menu of the utility: Отчёты -> Настройки...). In Logs of the main folder:
+#   Laptop-Helper-Toolkit.log  the log (the utility, Energy Saver and the cleanup append to it; this script
+#                           rewrites it in time order with the file locked, they wait meanwhile)
+#   Reports.state           up to when the events are in the log. The utility writes it when the log
+#                           is cleared, so the older events are not brought back
+# The utility runs this script (with its admin rights) when the log is opened from the menu and once an
+# hour. By hand: powershell -NoProfile -ExecutionPolicy Bypass -File Reports.ps1 -Open (in an admin
+# terminal: without admin rights some events can not be read). Windows PowerShell 5.1.
+
+param([switch]$Open)
+
+$ErrorActionPreference = 'Stop'
+$Version = '2026-12-07.1'
+# The one log: Logs in the main folder of the utility (above this module's folder); %LOCALAPPDATA%
+# where that can not be made (so too when dot-sourced without a file)
+$LogDir = $env:LOCALAPPDATA
+if ($PSScriptRoot) {
+    try { $LogDir = (New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path $PSScriptRoot) 'Logs')).FullName } catch { }
+}
+$LogFile = Join-Path $LogDir 'Laptop-Helper-Toolkit.log'
+$StateFile = Join-Path $LogDir 'Reports.state'
+
+# Defaults; settings.psd1 in the module folder overrides them
+$DefaultSettings = @{
+    FirstDays  = 7       # with no Reports.state (first run, the state removed): events of this many days
+    KeepDays   = 90      # lines older than this many days are removed
+    Crashes    = $true   # resets, unexpected shutdowns, blue screens, dumps, out of memory
+    Hardware   = $true   # WHEA, video driver resets, disk and USB errors
+    BtWifi     = $true   # Bluetooth and Wi-Fi errors, Wi-Fi connects and disconnects
+    Power      = $true   # charger / battery, sleep and wake, start and shutdown
+    AppCrashes = $true   # crashes and hangs of programs
+}
+
+# Settings: settings.psd1 next to this file (the utility changes it from its menu). A value that is
+# missing there or is of another kind than its default keeps the default; a file that can not be
+# read leaves all defaults. Returns @{ Values; Note } (Note: what went wrong, for the log)
+function Read-ModuleSettings([hashtable]$Defaults) {
+    $values = @{} + $Defaults
+    $file = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'settings.psd1' } else { $null }
+    if (-not $file -or -not [IO.File]::Exists($file)) { return @{ Values = $values; Note = 'settings.psd1 не найден, взяты значения по умолчанию' } }
+    try { $data = Import-PowerShellDataFile -Path $file }
+    catch { return @{ Values = $values; Note = "settings.psd1 не читается, взяты значения по умолчанию: $_" } }
+    $skipped = @()
+    foreach ($k in @($Defaults.Keys)) {
+        if (-not $data.ContainsKey($k)) { $skipped += $k; continue }
+        $v = $data[$k]; $d = $Defaults[$k]
+        $same = ($d -is [bool] -and $v -is [bool]) -or ($d -is [int] -and $v -is [int]) -or
+            ($d -is [string] -and $v -is [string]) -or ($d -is [hashtable] -and $v -is [hashtable])
+        if ($same) { $values[$k] = $v } else { $skipped += $k }
+    }
+    $note = if ($skipped.Count) { "settings.psd1: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
+    @{ Values = $values; Note = $note }
+}
+
+$TimeFormat = 'yyyy-MM-dd HH:mm:ss'
+$Invariant = [Globalization.CultureInfo]::InvariantCulture
+
+# ---------- one event -> one entry ----------
+
+function Limit-Text([string]$Text, [int]$Max = 220) {
+    $Text = ($Text -replace '\s+', ' ').Trim()
+    if ($Text.Length -le $Max) { return $Text }
+    $Text.Substring(0, $Max - 1) + '…'
+}
+
+# The first non-empty line of the event's text ("событие N" if Windows has no text for it)
+function Get-FirstLine($Event) {
+    $lines = @("$($Event.Message)" -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($lines.Count) { return Limit-Text $lines[0] }
+    "событие $($Event.Id)"
+}
+
+# The value of a "Name: value" line of the event's text (English or Russian name), $null if none
+function Get-MessageField($Event, [string[]]$Names) {
+    foreach ($n in $Names) {
+        if ("$($Event.Message)" -match "(?m)^\s*$([regex]::Escape($n))\s*:\s*(.+?)\s*$") { return $Matches[1] }
+    }
+    $null
+}
+
+function Get-Prop($Event, [int]$Index) {
+    try { $p = @($Event.Properties); if ($Index -lt $p.Count) { return $p[$Index].Value } } catch { }
+    $null
+}
+
+function ConvertTo-Number($Value) {
+    $n = [uint64]0
+    if ($null -ne $Value -and [uint64]::TryParse("$Value", [ref]$n)) { return $n }
+    [uint64]0
+}
+
+# @{ Tag; Text } for an event that goes into the log, $null for the others. $S: the settings
+function Get-EventEntry($E, $S) {
+    $p = "$($E.ProviderName)" -replace '^Microsoft-Windows-', ''
+    $id = [int]$E.Id
+    $bad = [int]$E.Level -in 1, 2, 3   # critical, error, warning
+    $first = { Get-FirstLine $E }
+
+    if ($S.Crashes) {
+        if ($p -eq 'Kernel-Power' -and $id -eq 41) {
+            $code = ConvertTo-Number (Get-Prop $E 0)
+            $text = 'Перезагрузка без нормального выключения (Kernel-Power 41)'
+            if ($code) { $text += ', синий экран 0x{0:X}' -f $code }
+            elseif (ConvertTo-Number (Get-Prop $E 6)) { $text += ', перед этим держали кнопку питания' }
+            else { $text += ', без синего экрана: зависание или пропало питание' }
+            return @{ Tag = 'Сбой'; Text = $text }
+        }
+        if ($p -eq 'EventLog' -and $id -eq 6008) { return @{ Tag = 'Сбой'; Text = "Неожиданное выключение (EventLog 6008): $(& $first)" } }
+        if ($id -eq 1001 -and $p -match '^(BugCheck|WER-SystemErrorReporting)$') { return @{ Tag = 'Синий экран'; Text = "$(& $first) (BugCheck 1001)" } }
+        if ($p -eq 'Resource-Exhaustion-Detector' -and $id -eq 2004) { return @{ Tag = 'Сбой'; Text = "Не хватило памяти (Resource-Exhaustion-Detector 2004): $(& $first)" } }
+        if ($p -eq 'Windows Error Reporting' -and $id -eq 1001) {
+            $name = Get-MessageField $E 'Имя события', 'Event Name'
+            if ($name -match '^(LiveKernelEvent|BlueScreen)$') {
+                $sig = @(foreach ($k in 'P1', 'P2', 'P3') { $v = Get-MessageField $E $k; if ($v) { "$k=$v" } }) -join ' '
+                return @{ Tag = 'Сбой'; Text = "Отчёт Windows (WER): $name $sig".Trim(); Once = $true }
+            }
+            return $null
+        }
+    }
+    if ($S.Hardware) {
+        if ($p -eq 'WHEA-Logger') { return @{ Tag = 'Железо'; Text = "WHEA $id`: $(& $first)" } }
+        if (($p -eq 'Display' -and $id -eq 4101) -or ($p -match '^(nvlddmkm|amdkmdag|amdwddmg)$' -and $bad)) { return @{ Tag = 'Видео'; Text = "$p $id`: $(& $first)" } }
+        if ($p -match '^(stornvme|storahci|disk|Ntfs)$' -and $bad) { return @{ Tag = 'Диск'; Text = "$p $id`: $(& $first)" } }
+        if ($p -eq 'USBXHCI' -and $bad) { return @{ Tag = 'USB'; Text = "USBXHCI $id`: $(& $first)" } }
+    }
+    if ($S.BtWifi) {
+        if ($p -eq 'BTHUSB' -and $bad) { return @{ Tag = 'Bluetooth'; Text = "BTHUSB $id`: $(& $first)" } }
+        if ($p -match '^mtk' -and $bad) {
+            $tag = if ($p -match 'bt') { 'Bluetooth' } else { 'Wi-Fi' }
+            return @{ Tag = $tag; Text = "$p $id`: $(& $first)" }
+        }
+        if ($p -eq 'WLAN-AutoConfig' -and $id -in 8001, 8002, 8003) {
+            $ssid = Get-MessageField $E 'SSID'
+            $why = Get-MessageField $E 'Причина', 'Reason', 'Причина сбоя', 'Failure Reason'
+            $what = @{ 8001 = 'Wi-Fi подключён'; 8002 = 'Wi-Fi не подключился'; 8003 = 'Wi-Fi отключён' }[$id]
+            $text = $what + $(if ($ssid) { ": $ssid" } else { '' }) + $(if ($why -and $id -ne 8001) { " ($(Limit-Text $why 120))" } else { '' })
+            return @{ Tag = 'Wi-Fi'; Text = $text }
+        }
+    }
+    if ($S.Power) {
+        if ($p -eq 'Kernel-Power' -and $id -eq 105) {
+            $ac = Get-Prop $E 0
+            $text = if ($null -eq $ac) { 'Смена источника питания' } elseif ([bool]$ac) { 'Питание: от сети' } else { 'Питание: от батареи' }
+            return @{ Tag = 'Питание'; Text = $text }
+        }
+        if ($p -eq 'Kernel-Power' -and $id -eq 42) { return @{ Tag = 'Питание'; Text = 'Уход в сон' } }
+        if ($p -eq 'Power-Troubleshooter' -and $id -eq 1) {
+            $src = Get-MessageField $E 'Источник выхода', 'Wake Source'
+            return @{ Tag = 'Питание'; Text = 'Выход из сна' + $(if ($src) { " (источник: $(Limit-Text $src 100))" } else { '' }) }
+        }
+        if ($p -eq 'Kernel-General' -and $id -eq 12) { return @{ Tag = 'Питание'; Text = 'Windows запущена' } }
+        if ($p -eq 'Kernel-General' -and $id -eq 13) { return @{ Tag = 'Питание'; Text = 'Windows выключена' } }
+        if ($p -eq 'User32' -and $id -eq 1074) { return @{ Tag = 'Питание'; Text = "Выключение или перезагрузка по запросу: $(& $first)" } }
+    }
+    if ($S.AppCrashes) {
+        if ($p -eq 'Application Error' -and $id -eq 1000) {
+            $app = Get-Prop $E 0; $module = Get-Prop $E 3; $code = Get-Prop $E 6
+            if (-not $app) { return @{ Tag = 'Программа'; Text = "Падение программы: $(& $first)" } }
+            return @{ Tag = 'Программа'; Text = "Падение: $app" + $(if ($module) { ", модуль $module" } else { '' }) + $(if ($code) { ", код $code" } else { '' }) }
+        }
+        if ($p -eq 'Application Hang' -and $id -eq 1002) {
+            $app = Get-Prop $E 0
+            return @{ Tag = 'Программа'; Text = 'Зависла и закрыта: ' + $(if ($app) { $app } else { & $first }) }
+        }
+    }
+    $null
+}
+
+# ---------- reading the event logs ----------
+
+function Get-TimeXPath([DateTime]$Since) {
+    "TimeCreated[@SystemTime>='$($Since.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", $Invariant))']"
+}
+
+# The XPath queries: which events of which log are read at all (Get-EventEntry picks from them).
+# System: every error and warning, and the informational events of the providers below
+$InfoProviders = 'Microsoft-Windows-Kernel-Power', 'Microsoft-Windows-Kernel-General', 'Microsoft-Windows-Power-Troubleshooter',
+    'User32', 'EventLog', 'Microsoft-Windows-WER-SystemErrorReporting', 'BugCheck', 'Microsoft-Windows-WHEA-Logger', 'Display'
+function Get-Queries([DateTime]$Since, $S) {
+    $time = Get-TimeXPath $Since
+    $providers = @($InfoProviders | ForEach-Object { "@Name='$_'" }) -join ' or '
+    $q = @(@{ Log = 'System'; XPath = "*[System[$time and (Level=1 or Level=2 or Level=3 or Provider[$providers])]]" })
+    if ($S.Crashes -or $S.AppCrashes) { $q += @{ Log = 'Application'; XPath = "*[System[$time and (EventID=1000 or EventID=1001 or EventID=1002)]]" } }
+    if ($S.BtWifi) { $q += @{ Log = 'Microsoft-Windows-WLAN-AutoConfig/Operational'; XPath = "*[System[$time and (EventID=8001 or EventID=8002 or EventID=8003)]]" } }
+    $q
+}
+
+# New memory dumps (blue screens: Minidump; driver resets: LiveKernelReports)
+function Get-DumpEntries([DateTime]$Since) {
+    if (-not $env:SystemRoot) { return }   # never a search from the root of the disk
+    $folders = @((Join-Path $env:SystemRoot 'Minidump'), (Join-Path $env:SystemRoot 'LiveKernelReports') | Where-Object { [IO.Directory]::Exists($_) })
+    if (-not $folders.Count) { return }
+    foreach ($f in @(Get-ChildItem -LiteralPath $folders -Recurse -File -Filter '*.dmp' -ErrorAction SilentlyContinue)) {
+        if ($f.LastWriteTime -lt $Since) { continue }
+        [pscustomobject]@{ Time = $f.LastWriteTime; Tag = 'Сбой'; Text = "Новый дамп памяти: $($f.FullName) ($([Math]::Round($f.Length / 1MB, 1)) МБ)"; Once = $false }
+    }
+}
+
+# Entries since $Since, in time order: @{ Time; Tag; Text; Once }
+function Get-NewEntries([DateTime]$Since, $S) {
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($q in Get-Queries $Since $S) {
+        $events = @()
+        try { $events = @(Get-WinEvent -LogName $q.Log -FilterXPath $q.XPath -ErrorAction SilentlyContinue) } catch { }   # no events, no such log
+        foreach ($e in $events) {
+            if (-not $e) { continue }
+            $entry = Get-EventEntry $e $S
+            if ($entry) { $rows.Add([pscustomobject]@{ Time = $e.TimeCreated; Tag = $entry.Tag; Text = $entry.Text; Once = [bool]$entry.Once }) }
+        }
+    }
+    if ($S.Crashes) { foreach ($d in Get-DumpEntries $Since) { $rows.Add($d) } }
+    @($rows | Sort-Object Time)
+}
+
+# ---------- the log ----------
+
+function Format-LogLine([DateTime]$Time, [string]$Tag, [string]$Text) { '{0}  [{1}] {2}' -f $Time.ToString($TimeFormat, $Invariant), $Tag, $Text }
+
+# Log lines for the entries: the same entry repeated in a row is one line with the count and the
+# time of the last one. Entries marked Once are left out if their text is in $Known already
+function Format-Entries($Rows, $Known) {
+    $seen = @{}
+    foreach ($k in @($Known)) { if ($k) { $seen[$k] = $true } }
+    $groups = New-Object System.Collections.Generic.List[object]
+    foreach ($r in @($Rows)) {
+        if (-not $r) { continue }
+        if ($r.Once) { if ($seen.ContainsKey($r.Text)) { continue }; $seen[$r.Text] = $true }
+        $last = if ($groups.Count) { $groups[$groups.Count - 1] } else { $null }
+        if ($last -and $last.Tag -eq $r.Tag -and $last.Text -eq $r.Text) { $last.Count++; $last.To = $r.Time; continue }
+        $groups.Add([pscustomobject]@{ From = $r.Time; To = $r.Time; Tag = $r.Tag; Text = $r.Text; Count = 1 })
+    }
+    foreach ($g in $groups) {
+        $text = $g.Text
+        if ($g.Count -gt 1) {
+            $end = if ($g.To.Date -eq $g.From.Date) { $g.To.ToString('HH:mm:ss', $Invariant) } else { $g.To.ToString('dd.MM HH:mm:ss', $Invariant) }
+            $text += " (×$($g.Count), до $end)"
+        }
+        Format-LogLine $g.From $g.Tag $text
+    }
+}
+
+# Texts of the Once entries already in the log ("Отчёт Windows (WER): ..."), to add each only once
+function Get-KnownOnce([string[]]$Lines) {
+    foreach ($l in @($Lines)) {
+        if ("$l" -match '^\S+ \S+  \[Сбой\] (Отчёт Windows \(WER\): .*?)( \(×\d+, до [^)]*\))?$') { $Matches[1] }
+    }
+}
+
+# The log and the new lines in time order; a line without a time stays with the line above it (the
+# order of lines with the same time is kept: the log first, then the new ones). Lines older than
+# $KeepFrom go
+function Merge-LogLines([string[]]$Existing, [string[]]$Added, [DateTime]$KeepFrom) {
+    $entries = New-Object System.Collections.Generic.List[object]
+    $order = 0
+    foreach ($line in @($Existing) + @($Added)) {
+        if ($null -eq $line) { continue }
+        $t = [DateTime]::MinValue
+        if ($line.Length -ge 19 -and [DateTime]::TryParseExact($line.Substring(0, 19), $TimeFormat, $Invariant, [Globalization.DateTimeStyles]::None, [ref]$t)) {
+            $entries.Add([pscustomobject]@{ Time = $t; Order = $order++; Lines = [System.Collections.Generic.List[string]]@($line) })
+        } elseif ($entries.Count) {
+            $entries[$entries.Count - 1].Lines.Add($line)
+        } elseif ($line.Trim()) {
+            $entries.Add([pscustomobject]@{ Time = [DateTime]::MinValue; Order = $order++; Lines = [System.Collections.Generic.List[string]]@($line) })
+        }
+    }
+    foreach ($e in @($entries | Where-Object { $_.Time -eq [DateTime]::MinValue -or $_.Time -ge $KeepFrom } | Sort-Object Time, Order)) { $e.Lines }
+}
+
+# Up to when the events are in the log (Reports.state), $null if unknown
+function Read-State {
+    try {
+        $t = [DateTime]::Parse(([IO.File]::ReadAllText($StateFile)).Trim(), $Invariant, [Globalization.DateTimeStyles]::RoundtripKind)
+        return $t.ToLocalTime()
+    } catch { }
+    $null
+}
+
+function Write-State([DateTime]$Time) { [IO.File]::WriteAllText($StateFile, $Time.ToUniversalTime().ToString('o', $Invariant)) }
+
+# The log opened for rewriting, locked: the others that append to it wait (they try again for 3 s).
+# Tried for up to 10 s; $null if it stays busy
+function Open-LogLocked {
+    for ($i = 0; $i -lt 100; $i++) {
+        try { return [IO.File]::Open($LogFile, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+        catch [IO.IOException] { Start-Sleep -Milliseconds 100 }
+    }
+    $null
+}
+
+function Read-LogLines($Stream) {
+    $buf = New-Object byte[] $Stream.Length
+    [void]$Stream.Seek(0, [IO.SeekOrigin]::Begin)
+    $n = 0; while ($n -lt $buf.Length) { $r = $Stream.Read($buf, $n, $buf.Length - $n); if ($r -le 0) { break }; $n += $r }
+    $text = [Text.Encoding]::UTF8.GetString($buf, 0, $n).TrimStart([char]0xFEFF)
+    @($text -split "`r?`n" | Where-Object { $_ -ne '' })
+}
+
+function Write-LogLines($Stream, [string[]]$Lines) {
+    $text = if (@($Lines).Count) { (@($Lines) -join "`r`n") + "`r`n" } else { '' }
+    $bytes = [byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes($text)
+    [void]$Stream.Seek(0, [IO.SeekOrigin]::Begin)
+    $Stream.SetLength(0)
+    $Stream.Write($bytes, 0, $bytes.Length)
+}
+
+# Adds the events since the last time to the log. Returns @{ Added; Since; LogFile }
+function Update-ReportLog {
+    $read = Read-ModuleSettings $DefaultSettings
+    $S = $read.Values
+    $now = Get-Date
+    $since = Read-State
+    if (-not $since -or $since -gt $now) { $since = $now.AddDays(-[Math]::Max(1, [int]$S.FirstDays)) }
+    $rows = @(Get-NewEntries $since $S)   # reading the event logs takes time: before the log is locked
+    $fs = Open-LogLocked
+    if (-not $fs) { throw "лог занят другой программой больше 10 с: $LogFile" }
+    try {
+        $old = @(Read-LogLines $fs)
+        $new = @(Format-Entries $rows @(Get-KnownOnce $old))
+        if ($read.Note -and -not @($old | Where-Object { "$_".EndsWith($read.Note) }).Count) { $new = @(Format-LogLine $now 'Отчёты' $read.Note) + $new }
+        $keepFrom = $now.Date.AddDays(-[Math]::Max(1, [int]$S.KeepDays))
+        $all = @(Merge-LogLines $old $new $keepFrom)
+        if ($new.Count -or $all.Count -ne $old.Count -or $fs.Length -eq 0) { Write-LogLines $fs $all }
+    } finally { $fs.Dispose() }
+    Write-State $now
+    [pscustomobject]@{ Added = $new.Count; Since = $since; LogFile = $LogFile }
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }   # dot-sourced (the tests): the functions only
+
+$result = Update-ReportLog
+if ($Open) {
+    Write-Host "Добавлено строк: $($result.Added) (события с $($result.Since.ToString('dd.MM.yyyy HH:mm'))). Лог: $($result.LogFile)"
+    Start-Process notepad.exe -ArgumentList "`"$($result.LogFile)`""
+} else {
+    $result
+}
