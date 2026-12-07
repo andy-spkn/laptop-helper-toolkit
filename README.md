@@ -2,6 +2,13 @@
 
 Утилита в трее Windows для **ноутбуков ASUS с установленным [G-Helper](https://github.com/seerge/g-helper)**: несколько полезных скриптов PowerShell в одном меню значка у часов. Проверена на ASUS TUF Gaming A17 (FA706QM).
 
+[![Release](https://img.shields.io/github/v/release/andy-spkn/laptop-helper-toolkit)](https://github.com/andy-spkn/laptop-helper-toolkit/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/andy-spkn/laptop-helper-toolkit)](LICENSE)
+![PowerShell 5.1](https://img.shields.io/badge/PowerShell-5.1-5391FE?logo=powershell&logoColor=white)
+![Windows 11](https://img.shields.io/badge/Windows-11-0078D4)
+
+![Laptop Helper Toolkit](docs/banner.png)
+
 *A Windows tray utility (PowerShell 5.1 + WinForms) for ASUS laptops with G-Helper installed (tested on the TUF Gaming A17): G-Helper power modes driven by Windows Energy Saver, junk cleanup, one log with important Windows events, and a blocker for the Copilot app that Windows 11 Home keeps reinstalling. The UI is in Russian.*
 
 > **Неофициальный проект.** Не связан с ASUSTeK Computer Inc. и не одобрен ею. ASUS, TUF и TUF Gaming — товарные знаки их владельцев; здесь они упоминаются только чтобы указать, на каком ноутбуке утилита проверена. G-Helper — отдельный независимый проект, утилита лишь нажимает его горячие клавиши.
