@@ -1,4 +1,4 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-09.5
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-10.2
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
@@ -16,7 +16,8 @@
 #     free, DISM component cleanup, the Windows Disk Cleanup;
 #   - a warning (red dot on the icon and a notification) when Energy Saver is enabled but has not been
 #     running for 1.5 min;
-#   - "Об утилите": version, folders, versions of the modules;
+#   - "Об утилите": the version (one for the whole utility), folders, the modules with a "?" each
+#     that tells what the module does;
 #   - Настройки утилиты: light or dark theme, "Запускать вместе с Windows" (the logon trigger of the
 #     task "Laptop Helper Toolkit").
 # Menu icons: glyphs of the Windows icon font, colored by state for Energy Saver. Menu and buttons in
@@ -44,7 +45,7 @@
 param([switch]$Install, [switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-09.5'
+$Version = '2026-12-10.2'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -522,19 +523,32 @@ function Get-FileVersion([string]$Path) {
     $null
 }
 
-# Text of "Об утилите": version, folders, the version of every module (read from its file each time)
-# and script files that do not belong where they lie
-function Get-AboutText {
-    $lines = @("$AppName, версия $Version", '', "Папка: $Dir", "Лог: $LogFile", '', 'Модули:')
+# What every module does, for its "?" in "Об утилите"
+$ModuleInfo = [ordered]@{
+    EnergySaver = @{ Name = 'G-Helper Energy Saver'; Help = 'Когда включается энергосбережение Windows или меняется питание (зарядка или батарея), переключает режим G-Helper и яркость экрана на ступень ниже или выше. Работает в фоне своей задачей Планировщика, включается и настраивается из меню.' }
+    Cleanup     = @{ Name = 'Очистка мусора'; Help = 'Удаляет временные файлы Windows, распакованные установщики драйверов AMD и NVIDIA, кэш оптимизации доставки и другое — что именно, выбирается в настройках. Запускается из меню; там же можно посчитать, сколько места освободится.' }
+    Reports     = @{ Name = 'Отчёты'; Help = 'Собирает в общий лог утилиты важные события Windows: сбои и синие экраны, ошибки железа, диска, USB, Bluetooth и Wi-Fi, сон и питание, падения программ. Добавляет их раз в час и при открытии лога.' }
+    CopilotBlocker = @{ Name = 'Copilot Blocker'; Help = 'Удаляет приложение Copilot, которое Windows ставит заново сама. Проверяет при входе в Windows и затем каждые несколько часов (период — в настройках); если что-то удалило, показывает уведомление.' }
+}
+
+# "Об утилите": @{ Heading; Text; Rows }. One version for the whole utility; a row with a "?" for every
+# module (a missing file or settings.psd1 is said in its row); script files that do not belong where
+# they lie
+function Get-AboutInfo {
+    $lines = @("Папка: $Dir", "Лог: $LogFile")
+    $rows = @()
     foreach ($id in $Modules.Keys) {
         $p = Get-ModuleFile $id
-        $what = if (-not [IO.File]::Exists($p)) { 'нет файла' } else { $v = Get-FileVersion $p; if ($v) { "версия $v" } else { 'без номера версии' } }
-        if ([IO.File]::Exists($p) -and -not [IO.File]::Exists((Get-ModuleSettingsFile $id))) { $what += ', нет settings.psd1' }
-        $lines += "• $($Modules[$id])\$($Modules[$id]).ps1 - $what"
+        $info = $ModuleInfo[$id]
+        $text = $info.Name
+        if (-not [IO.File]::Exists($p)) { $text += " — нет файла $($Modules[$id])\$($Modules[$id]).ps1" }
+        elseif (-not [IO.File]::Exists((Get-ModuleSettingsFile $id))) { $text += ' — нет settings.psd1' }
+        $rows += @{ Text = $text; HelpTitle = $info.Name; Help = $info.Help }
     }
     $other = @(Get-StrayFiles)
-    if ($other.Count) { $lines += '', 'Лишние файлы скриптов (утилита их не использует, можно удалить):'; $lines += @($other | ForEach-Object { "• $_" }) }
-    $lines -join "`r`n"
+    $tail = ''
+    if ($other.Count) { $tail = (@('Лишние файлы скриптов (утилита их не использует, можно удалить):') + @($other | ForEach-Object { "• $_" })) -join "`r`n" }
+    @{ Heading = "$AppName, версия $Version"; Text = ($lines -join "`r`n"); Rows = $rows; Tail = $tail }
 }
 
 # Script files that are not where the utility looks: in the main folder anything but its own file, in a
@@ -1588,8 +1602,10 @@ function Get-AboutButtons {
 
 # $Extra: more buttons left of OK, @{ Text; Action; Enabled; Glyph (an icon) }; they do not close the window
 # $Check: a check box under the text, unticked; ticked or not after the window: $script:DialogChecked
+# $Rows: lines under the text, @{ Text; HelpTitle; Help }, each with a "?" button (its Help in a window),
+# under the title $RowsTitle; $Tail: text under the rows
 $DialogChecked = $false
-function Show-Dialog([string]$Title, [string]$Text, [string]$Kind = 'Information', [switch]$YesNo, [string]$Heading, [object[]]$Extra, [string]$Check) {
+function Show-Dialog([string]$Title, [string]$Text, [string]$Kind = 'Information', [switch]$YesNo, [string]$Heading, [object[]]$Extra, [string]$Check, [object[]]$Rows, [string]$RowsTitle, [string]$Tail) {
     $f = New-Form $Title
     $f.AutoSize = $true
     $f.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
@@ -1608,7 +1624,7 @@ function Show-Dialog([string]$Title, [string]$Text, [string]$Kind = 'Information
     $label = New-TextBlock $Text 560 $f.Font
     $label.Margin = New-Object System.Windows.Forms.Padding 3, 6, 3, 3
     $box = $null
-    if ($Heading -or $Check) {   # a bold first line above the text, a check box below it
+    if ($Heading -or $Check -or $Rows -or $Tail) {   # a bold first line above the text; rows, more text, a check box below it
         $label.Margin = New-Object System.Windows.Forms.Padding 0
         $stack = New-Object System.Windows.Forms.FlowLayoutPanel
         $stack.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
@@ -1622,6 +1638,33 @@ function Show-Dialog([string]$Title, [string]$Text, [string]$Kind = 'Information
             $stack.Controls.Add($head)
         }
         $stack.Controls.Add($label)
+        if ($Rows) {
+            if ($RowsTitle) {
+                $rt = New-TextBlock $RowsTitle 560 $f.Font
+                $rt.Margin = New-Object System.Windows.Forms.Padding 0, 12, 0, 2
+                $stack.Controls.Add($rt)
+            }
+            $table = New-Object System.Windows.Forms.TableLayoutPanel
+            $table.ColumnCount = 2
+            $table.AutoSize = $true
+            $table.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $table.Margin = New-Object System.Windows.Forms.Padding 0
+            $n = 0
+            foreach ($r in @($Rows)) {
+                $t = New-TextBlock "• $($r.Text)" 500 $f.Font
+                $t.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+                $t.Margin = New-Object System.Windows.Forms.Padding 0, 4, 0, 4
+                $table.Controls.Add($t, 0, $n)
+                if ($r.Help) { $table.Controls.Add((New-HelpButton $r.HelpTitle $r.Help), 1, $n) }
+                $n++
+            }
+            $stack.Controls.Add($table)
+        }
+        if ($Tail) {
+            $tl = New-TextBlock $Tail 560 $f.Font
+            $tl.Margin = New-Object System.Windows.Forms.Padding 0, 12, 0, 0
+            $stack.Controls.Add($tl)
+        }
         if ($Check) {
             $box = New-Object System.Windows.Forms.CheckBox
             $box.Text = $Check; $box.AutoSize = $true
@@ -2413,7 +2456,7 @@ function Build-Menu([switch]$Warm) {
 
     Add-Separator $Menu.Items
     [void](Add-Item $Menu.Items 'Настройки утилиты...' { Invoke-Safely { Edit-TraySettings } })
-    [void](Add-Item $Menu.Items 'Об утилите' { Invoke-Safely { $a = @((Get-AboutText) -split "`r`n"); [void](Show-Dialog "Об утилите $AppName" (($a | Select-Object -Skip 2) -join "`r`n") 'Information' -Heading $a[0] -Extra (Get-AboutButtons)) } })
+    [void](Add-Item $Menu.Items 'Об утилите' { Invoke-Safely { $a = Get-AboutInfo; [void](Show-Dialog "Об утилите $AppName" $a.Text 'Information' -Heading $a.Heading -Rows $a.Rows -RowsTitle 'Модули:' -Tail $a.Tail -Extra (Get-AboutButtons)) } })
     Add-Separator $Menu.Items
     [void](Add-Item $Menu.Items 'Закрыть утилиту' { Exit-Tray 'Закрыта из меню' })
     $itemsMs = $clock.ElapsedMilliseconds - $statesMs - $logMs

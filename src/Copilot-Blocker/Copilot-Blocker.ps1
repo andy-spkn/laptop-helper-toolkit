@@ -1,4 +1,4 @@
-﻿# Copilot-Blocker.ps1 - version 2026-12-07.1
+﻿# Copilot-Blocker.ps1 - version 2026-12-10.2
 # Module "Copilot Blocker" of Laptop Helper Toolkit: Windows 11 Home installs the Copilot app again by
 # itself after it was removed (05.12.2026). Home has no AppLocker and the policy "Remove Microsoft
 # Copilot app" removes it only once, so this script removes it every time it finds it. One check per
@@ -17,7 +17,7 @@
 # to this file. Windows PowerShell 5.1.
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-07.1'
+$Version = '2026-12-10.2'
 
 # The one log of the utility: Logs in its main folder (the folder above this module's); where that can
 # not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)

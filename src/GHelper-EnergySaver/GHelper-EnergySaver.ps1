@@ -1,4 +1,4 @@
-﻿# GHelper-EnergySaver.ps1 - version 2026-12-07.1
+﻿# GHelper-EnergySaver.ps1 - version 2026-12-10.2
 # Windows Energy Saver lowers the G-Helper mode and the screen brightness by one step
 # (Modes in settings.psd1 next to this file; the defaults are below):
 #   plugged in: OFF -> Turbo, 100%      ON -> Balanced, 75%
@@ -13,7 +13,7 @@
 # Requires Windows PowerShell 5.1 (powershell.exe).
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-07.1'
+$Version = '2026-12-10.2'
 # The one log of the utility: Logs in its main folder (the folder above this module's); where that can
 # not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)
 $LogDir = $env:LOCALAPPDATA

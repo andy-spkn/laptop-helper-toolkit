@@ -1,11 +1,14 @@
-﻿# Reports.ps1 - version 2026-12-09.2
+﻿# Reports.ps1 - version 2026-12-10.2
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
 #   [Сбой]        reset without a normal shutdown (Kernel-Power 41, with the blue screen code if there
 #                 was one), unexpected shutdown (EventLog 6008), out of memory (Resource-Exhaustion 2004),
 #                 a new memory dump, WER LiveKernelEvent/BlueScreen reports (each signature only once:
-#                 Windows re-sends its old unsent queue many times a day)
+#                 Windows re-sends its old unsent queue many times a day). A WER report is sent later than
+#                 the crash: the line says what it was (a blue screen: dump in Minidump; a live dump
+#                 without a restart: LiveKernelReports), the code in words and when the crash was (from
+#                 the dump file), and stands at the time of the crash when that is known
 #   [Синий экран] BugCheck 1001
 #   [Железо] [Видео] [Диск] [USB]  WHEA, video driver resets (Display 4101, nvlddmkm, amdkmdag),
 #                 NVMe/disk/NTFS errors (stornvme, storahci, disk, Ntfs), USB controller errors
@@ -30,7 +33,7 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-09.2'
+$Version = '2026-12-10.2'
 # The one log: Logs in the main folder of the utility (above this module's folder); %LOCALAPPDATA%
 # where that can not be made (so too when dot-sourced without a file)
 $LogDir = $env:LOCALAPPDATA
@@ -150,6 +153,73 @@ function Add-PowerContext($Rows) {
     }
 }
 
+# Stop codes in words (blue screens and live dumps that happen on this kind of laptop)
+$StopCodes = @{
+    0x19C = 'экран не включился после сна (WIN32K_POWER_WATCHDOG_TIMEOUT)'
+    0x10E = 'сбой видеопамяти (VIDEO_MEMORY_MANAGEMENT_INTERNAL)'
+    0x116 = 'видеодрайвер не восстановился (VIDEO_TDR_FAILURE)'
+    0x117 = 'видеодрайвер завис и перезапущен (VIDEO_TDR_TIMEOUT_DETECTED)'
+    0x141 = 'видеодрайвер завис и перезапущен (VIDEO_ENGINE_TIMEOUT_DETECTED)'
+    0x1A1 = 'долгий вызов win32k (WIN32K_CALLOUT_WATCHDOG_LIVEDUMP)'
+    0x15F = 'видеодрайвер: переход питания (CONNECTED_STANDBY_WATCHDOG_TIMEOUT_LIVEDUMP)'
+    0x9F  = 'драйвер не перешёл в режим питания (DRIVER_POWER_STATE_FAILURE)'
+    0x133 = 'драйвер завис (DPC_WATCHDOG_VIOLATION)'
+    0x124 = 'аппаратная ошибка (WHEA_UNCORRECTABLE_ERROR)'
+    0x1A  = 'ошибка памяти (MEMORY_MANAGEMENT)'
+    0xD1  = 'ошибка драйвера (DRIVER_IRQL_NOT_LESS_OR_EQUAL)'
+    0x3B  = 'ошибка в системном вызове (SYSTEM_SERVICE_EXCEPTION)'
+    0x7E  = 'необработанное исключение драйвера (SYSTEM_THREAD_EXCEPTION_NOT_HANDLED)'
+    0xEF  = 'завершился критический процесс (CRITICAL_PROCESS_DIED)'
+}
+
+# "0x19C, экран не включился после сна (...)" for a hex code ("19c"), the code alone if unknown
+function Format-StopCode([string]$Hex) {
+    $n = [uint64]0
+    if (-not [uint64]::TryParse(("$Hex".Trim() -replace '^0x', ''), [Globalization.NumberStyles]::HexNumber, $Invariant, [ref]$n)) { return "код $Hex" }
+    $text = '0x{0:X}' -f $n
+    if ($n -le 0xFFFF -and $StopCodes.ContainsKey([int]$n)) { $text += ', ' + $StopCodes[[int]$n] }
+    $text
+}
+
+# The dump a WER report carries: @{ Kind = 'Minidump' | 'LiveKernelReports'; Path; Name; Time } or $null.
+# Time: the dump file's time if it is still on the disk, else from its name (LiveKernelReports:
+# NAME-YYYYMMDD-HHMM.dmp; Minidump: MMDDYY-NNNNN-NN.dmp, the day only), $null if neither
+function Get-WerDump($Event) {
+    $m = [regex]::Match("$($Event.Message)", '(?i)([A-Z]:\\[^\r\n]*?\\(Minidump|LiveKernelReports)\\[^\r\n]*?\.dmp)')
+    if (-not $m.Success) { return $null }
+    $path = $m.Groups[1].Value
+    $kind = if ($m.Groups[2].Value -match '^(?i)minidump$') { 'Minidump' } else { 'LiveKernelReports' }
+    $name = $path -replace '^.*\\', ''
+    $time = $null; $day = $false
+    try { if ([IO.File]::Exists($path)) { $time = [IO.File]::GetLastWriteTime($path) } } catch { }
+    if (-not $time) {
+        $t = [DateTime]::MinValue
+        if ($name -match '-(\d{8}-\d{4})\.dmp$' -and [DateTime]::TryParseExact($Matches[1], 'yyyyMMdd-HHmm', $Invariant, [Globalization.DateTimeStyles]::None, [ref]$t)) { $time = $t }
+        elseif ($name -match '^(\d{6})-' -and [DateTime]::TryParseExact($Matches[1], 'MMddyy', $Invariant, [Globalization.DateTimeStyles]::None, [ref]$t)) { $time = $t; $day = $true }
+    }
+    @{ Kind = $kind; Path = $path; Name = $name; Time = $time; DayOnly = $day }
+}
+
+# The line of a WER LiveKernelEvent/BlueScreen report. The report is sent later than the crash
+# (often many at once): the line says what the crash was and when; Time (when known to the minute)
+# puts the line at the crash, not at the sending
+function Format-WerEntry($E, [string]$Name) {
+    $code = Format-StopCode (Get-MessageField $E 'P1')
+    $dump = Get-WerDump $E
+    $live = if ($dump) { $dump.Kind -eq 'LiveKernelReports' } else { $Name -eq 'LiveKernelEvent' }
+    $text = if ($live) { "Отчёт Windows (WER): живой дамп без перезагрузки: $code" } elseif ($dump) { "Отчёт Windows (WER): синий экран с перезагрузкой: $code" } else { "Отчёт Windows (WER): синий экран (дамп в отчёте не указан): $code" }
+    $time = $null
+    if ($dump -and $dump.Time) {
+        $when = if ($dump.DayOnly) { $dump.Time.ToString('dd.MM.yyyy', $Invariant) } else { $dump.Time.ToString('dd.MM.yyyy HH:mm', $Invariant); $time = $dump.Time }
+        $text += ", сбой был $when"
+    }
+    if ($dump) { $text += ", дамп $($dump.Name)" }
+    else { $sig = @(foreach ($k in 'P2', 'P3') { $v = Get-MessageField $E $k; if ($v) { "$k=$v" } }) -join ' '; if ($sig) { $text += " ($sig)" } }
+    $entry = @{ Tag = 'Сбой'; Text = $text; Once = $true }
+    if ($time) { $entry.Time = $time }
+    $entry
+}
+
 # @{ Tag; Text } for an event that goes into the log, $null for the others. $S: the settings
 function Get-EventEntry($E, $S) {
     $p = "$($E.ProviderName)" -replace '^Microsoft-Windows-', ''
@@ -171,10 +241,7 @@ function Get-EventEntry($E, $S) {
         if ($p -eq 'Resource-Exhaustion-Detector' -and $id -eq 2004) { return @{ Tag = 'Сбой'; Text = "Не хватило памяти (Resource-Exhaustion-Detector 2004): $(& $first)" } }
         if ($p -eq 'Windows Error Reporting' -and $id -eq 1001) {
             $name = Get-MessageField $E 'Имя события', 'Event Name'
-            if ($name -match '^(LiveKernelEvent|BlueScreen)$') {
-                $sig = @(foreach ($k in 'P1', 'P2', 'P3') { $v = Get-MessageField $E $k; if ($v) { "$k=$v" } }) -join ' '
-                return @{ Tag = 'Сбой'; Text = "Отчёт Windows (WER): $name $sig".Trim(); Once = $true }
-            }
+            if ($name -match '^(LiveKernelEvent|BlueScreen)$') { return Format-WerEntry $E $name }
             return $null
         }
     }
@@ -253,7 +320,8 @@ function Get-DumpEntries([DateTime]$Since) {
     if (-not $folders.Count) { return }
     foreach ($f in @(Get-ChildItem -LiteralPath $folders -Recurse -File -Filter '*.dmp' -ErrorAction SilentlyContinue)) {
         if ($f.LastWriteTime -lt $Since) { continue }
-        [pscustomobject]@{ Time = $f.LastWriteTime; Tag = 'Сбой'; Text = "Новый дамп памяти: $($f.FullName) ($([Math]::Round($f.Length / 1MB, 1)) МБ)"; Once = $false }
+        $what = if ($f.FullName -match '(?i)\\LiveKernelReports\\') { 'Новый живой дамп (без перезагрузки)' } else { 'Новый дамп синего экрана' }
+        [pscustomobject]@{ Time = $f.LastWriteTime; Tag = 'Сбой'; Text = "${what}: $($f.FullName) ($([Math]::Round($f.Length / 1MB, 1)) МБ)"; Once = $false }
     }
 }
 
@@ -266,7 +334,7 @@ function Get-NewEntries([DateTime]$Since, $S) {
         foreach ($e in $events) {
             if (-not $e) { continue }
             $entry = Get-EventEntry $e $S
-            if ($entry) { $rows.Add([pscustomobject]@{ Time = $e.TimeCreated; Tag = $entry.Tag; Text = $entry.Text; Once = [bool]$entry.Once }) }
+            if ($entry) { $rows.Add([pscustomobject]@{ Time = $(if ($entry.Time) { $entry.Time } else { $e.TimeCreated }); Tag = $entry.Tag; Text = $entry.Text; Once = [bool]$entry.Once }) }
         }
     }
     if ($S.Crashes) { foreach ($d in Get-DumpEntries $Since) { $rows.Add($d) } }
