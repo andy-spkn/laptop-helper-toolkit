@@ -1,4 +1,4 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-07.1
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-09.5
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
@@ -44,7 +44,7 @@
 param([switch]$Install, [switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-07.1'
+$Version = '2026-12-09.5'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -770,8 +770,30 @@ function Remove-Script($S) {
 }
 
 # The last line of the one log with this tag ("[Energy Saver]"), from its last 256 KB; $null if none
-function Get-LastTagged([string]$Tag) {
+# The end of the log as lines. Build-Menu reads it once per build (2026-12-09: each module read and
+# split up to 256 KB of the log on its own, the menu got slower as the log grew, up to 831 ms)
+function Get-LogTailLines {
+    try {
+        $fs = [IO.File]::Open($LogFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $n = [int][Math]::Min($fs.Length, 262144)
+            if ($n -le 0) { return ,@() }
+            [void]$fs.Seek(-$n, [IO.SeekOrigin]::End)
+            $buf = New-Object byte[] $n
+            $read = $fs.Read($buf, 0, $n)
+            return ,([Text.Encoding]::UTF8.GetString($buf, 0, $read) -split "`r?`n")
+        } finally { $fs.Dispose() }
+    } catch { }
+    ,@()
+}
+
+# The last log line with the tag; from $Lines (Get-LogTailLines) when given, else from the log
+function Get-LastTagged([string]$Tag, $Lines = $null) {
     $mark = "  [$Tag] "
+    if ($null -ne $Lines) {
+        for ($i = $Lines.Count - 1; $i -ge 0; $i--) { if ($Lines[$i].Contains($mark)) { return $Lines[$i] } }
+        return $null
+    }
     try {
         $fs = [IO.File]::Open($LogFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
         try {
@@ -2026,13 +2048,16 @@ function Show-ReportLog {
     $bar.AutoSize = $true
     $bar.Padding = New-Object System.Windows.Forms.Padding 6
     $specs = @(
-        @{ Text = 'Обновить'; Click = { $b = $this.Tag; Invoke-Safely { $p = Invoke-ReportUpdate; Set-ReportBox $b; if ($p) { Show-Error "События Windows не добавлены: $p" } } } }
-        @{ Text = 'Очистить лог'; Click = { $b = $this.Tag; Invoke-Safely { if (Invoke-ClearLog) { Set-ReportBox $b } } } }
-        @{ Text = 'Открыть в Блокноте'; Click = { Invoke-Safely { Start-Process notepad.exe -ArgumentList "`"$LogFile`"" } } }
+        @{ Text = 'Обновить'; Glyph = 0xE72C; Click = { $b = $this.Tag; Invoke-Safely { $p = Invoke-ReportUpdate; Set-ReportBox $b; if ($p) { Show-Error "События Windows не добавлены: $p" } } } }
+        @{ Text = 'Очистить лог'; Glyph = 0xE74D; Click = { $b = $this.Tag; Invoke-Safely { if (Invoke-ClearLog) { Set-ReportBox $b } } } }
+        @{ Text = 'Открыть в Блокноте'; Glyph = 0xE70F; Click = { Invoke-Safely { Start-Process notepad.exe -ArgumentList "`"$LogFile`"" } } }
+        @{ Text = 'Папка лога'; Glyph = 0xE838; Click = { Invoke-Safely { Start-Process explorer.exe -ArgumentList "`"$LogDir`"" } } }
     )
     foreach ($s in $specs) {
         $b = New-Button
         $b.Text = $s.Text; $b.AutoSize = $true; $b.MinimumSize = New-Object System.Drawing.Size 120, 30; $b.Tag = $box
+        # icons like on the buttons of «Об утилите» and in the menu (Refresh, Delete, Edit, FolderOpen; 2026-12-09.4)
+        try { $b.Image = Get-CachedIcon $s.Glyph (Get-IconColor $null) ([Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)) } catch { }
         $b.add_Click($s.Click)
         $bar.Controls.Add($b)
     }
@@ -2252,6 +2277,26 @@ function New-EnergyBitmap([System.Drawing.Color]$Color, [int]$Size) {
     ConvertTo-IconBitmap $path $Color $Size
 }
 
+# Icons drawn once and kept: glyph|colour|size -> bitmap (2026-12-09: every build drew them anew and
+# the old ones were never freed)
+$IconCache = @{}
+function Get-CachedIcon([int]$Glyph, [System.Drawing.Color]$Color, [int]$Size) {
+    $key = "$Glyph|$($Color.ToArgb())|$Size"
+    if (-not $IconCache.ContainsKey($key)) {
+        $IconCache[$key] = if ($Glyph -eq -1) { New-EnergyBitmap $Color $Size } else { New-GlyphBitmap $Glyph $Color $Size }
+    }
+    $IconCache[$key]
+}
+
+# Takes the cached icons off the items before they are disposed (an item may dispose its image)
+function Clear-MenuImages($Items) {
+    foreach ($item in @($Items)) {
+        if ($item -isnot [System.Windows.Forms.ToolStripMenuItem]) { continue }
+        $item.Image = $null
+        if ($item.DropDownItems.Count) { Clear-MenuImages $item.DropDownItems }
+    }
+}
+
 # Icons for the items (and submenus) of a menu
 function Set-MenuIcons($Items, [int]$Size) {
     foreach ($item in @($Items)) {
@@ -2260,8 +2305,7 @@ function Set-MenuIcons($Items, [int]$Size) {
         if ($glyph) {
             $state = Get-IconState $item.Text
             if (-not $state -and $item.Font.Bold) { $state = 'accent' }
-            if ($glyph -eq -1) { $bmp = New-EnergyBitmap (Get-IconColor $state) $Size }
-            else { $bmp = New-GlyphBitmap $glyph (Get-IconColor $state) $Size }
+            $bmp = Get-CachedIcon $glyph (Get-IconColor $state) $Size
             if ($bmp) { $item.Image = $bmp }
         }
         if ($item.DropDownItems.Count) {
@@ -2271,20 +2315,23 @@ function Set-MenuIcons($Items, [int]$Size) {
     }
 }
 
-function Build-Menu {
+function Build-Menu([switch]$Warm) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $old = @($Menu.Items)
+    Clear-MenuImages $old
     $Menu.Items.Clear()
     foreach ($x in $old) { $x.Dispose() }
     $states = Get-AllStates
     $statesMs = $clock.ElapsedMilliseconds
+    $tail = Get-LogTailLines
+    $logMs = $clock.ElapsedMilliseconds - $statesMs
 
     foreach ($one in $Scripts) {
         $state = $states[$one.Id]
         $hasFile = [IO.File]::Exists((Get-ScriptPath $one))
         $sub = Add-Item $Menu.Items "$($one.Name): $($StateText[$state])" $null $one
         $items = $sub.DropDownItems
-        $last = Format-LastEntry (Get-LastTagged $one.LogTag)
+        $last = Format-LastEntry (Get-LastTagged $one.LogTag $tail)
         $info = @()
         if ($one.Periodic -and $state -ne 'missing') {
             $task = Get-TaskInfo $one.Task
@@ -2341,7 +2388,7 @@ function Build-Menu {
 
     $clean = Get-ModuleFile 'Cleanup'
     $junk = Add-Item $Menu.Items 'Очистка мусора' $null $null
-    $lastClean = Format-LastEntry (Get-LastTagged 'Очистка')
+    $lastClean = Format-LastEntry (Get-LastTagged 'Очистка' $tail)
     if ($lastClean) { [void](Add-Item $junk.DropDownItems $lastClean $null $null $false); Add-Separator $junk.DropDownItems }
     if ([IO.File]::Exists($clean)) {
         [void](Add-Item $junk.DropDownItems 'Очистить...' { Invoke-Safely { Invoke-Cleanup } })
@@ -2369,11 +2416,15 @@ function Build-Menu {
     [void](Add-Item $Menu.Items 'Об утилите' { Invoke-Safely { $a = @((Get-AboutText) -split "`r`n"); [void](Show-Dialog "Об утилите $AppName" (($a | Select-Object -Skip 2) -join "`r`n") 'Information' -Heading $a[0] -Extra (Get-AboutButtons)) } })
     Add-Separator $Menu.Items
     [void](Add-Item $Menu.Items 'Закрыть утилиту' { Exit-Tray 'Закрыта из меню' })
+    $itemsMs = $clock.ElapsedMilliseconds - $statesMs - $logMs
     $iconSize = [Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)
     $Menu.ImageScalingSize = [System.Drawing.Size]::new($iconSize, $iconSize)
     try { Set-MenuIcons $Menu.Items $iconSize } catch { Write-TrayLog "Иконки меню не нарисовались: $_" }   # the menu works without them
+    $iconsMs = $clock.ElapsedMilliseconds - $statesMs - $logMs - $itemsMs
     Set-MenuTheme
-    if ($clock.ElapsedMilliseconds -ge 250) { Write-TrayLog "Меню строилось $($clock.ElapsedMilliseconds) мс (состояния $statesMs мс): медленно" }
+    $themeMs = $clock.ElapsedMilliseconds - $statesMs - $logMs - $itemsMs - $iconsMs
+    # by stages (2026-12-09.2), to see what makes it slow
+    if (-not $Warm -and $clock.ElapsedMilliseconds -ge 250) { Write-TrayLog "Меню строилось $($clock.ElapsedMilliseconds) мс: состояния $statesMs, лог $logMs, пункты $itemsMs, иконки $iconsMs, тема $themeMs (кэш иконок: $($IconCache.Count)): медленно" }
 }
 
 # ---------- run ----------
@@ -2433,6 +2484,10 @@ $ParentTimer.add_Tick({
     if ($Parent -and $Parent.Name -eq 'conhost' -and -not (Test-ParentAlive $Parent)) { Exit-Tray 'Задача остановлена (её conhost завершён): утилита закрывается' }
 })
 
+# The menu is built once before the icon shows up (2026-12-09.5): the first build draws all icons,
+# loads the icon font and compiles the menu code (~260 ms). In .3 a timer did it 3 s after the start,
+# but the menu was usually opened sooner than that (log of 09.12: within 1 s of every start)
+Invoke-Quietly { Build-Menu -Warm }
 $Tray.Visible = $true
 Invoke-Quietly { Update-Status }
 $StatusTimer.Start()

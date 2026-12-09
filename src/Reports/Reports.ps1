@@ -1,4 +1,4 @@
-﻿# Reports.ps1 - version 2026-12-07.1
+﻿# Reports.ps1 - version 2026-12-09.2
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
@@ -30,7 +30,7 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-07.1'
+$Version = '2026-12-09.2'
 # The one log: Logs in the main folder of the utility (above this module's folder); %LOCALAPPDATA%
 # where that can not be made (so too when dot-sourced without a file)
 $LogDir = $env:LOCALAPPDATA
@@ -109,6 +109,47 @@ function ConvertTo-Number($Value) {
     [uint64]0
 }
 
+# User32 1074 as a short line: what was asked (restart / power off), by which program, for which
+# user, and the reason when Windows gives one. The first line of the event's text was cut at 220
+# characters and lost the reason (2026-12-09)
+function Format-ShutdownRequest($E) {
+    $proc = "$(Get-Prop $E 0)"; $reason = "$(Get-Prop $E 2)"; $type = "$(Get-Prop $E 4)"; $user = "$(Get-Prop $E 6)"
+    if (-not $proc -and -not $type) { return "Выключение или перезагрузка по запросу: $(Get-FirstLine $E)" }
+    $what = if ($type -match 'перезап|restart|перезагр') { 'Перезагрузка' } elseif ($type -match 'заверш|выключ|power ?off|shutdown') { 'Выключение' } else { "Выключение или перезагрузка ($type)" }
+    $name = ($proc -replace '\s*\(.*$', '').Trim() -replace '^.*\\', ''
+    $text = "$what по запросу: $name"
+    $user = $user -replace '^.*\\', ''
+    if ($user -and $user -notmatch '^(SYSTEM|СИСТЕМА)$') { $text += " ($user)" }
+    $reason = ($reason -replace '\s+', ' ').Trim()
+    if ($reason -and $reason -notmatch 'перечислен|не указан|No title for this reason') { $text += ", причина: $(Limit-Text $reason 80)" }
+    $text
+}
+
+# Context for the power lines (2026-12-09): a change of the power source soon after waking is marked
+# (the blue screens 0x19C of 03.12.2026 came the second the charger went in after a wake), and the
+# "на батарее" Windows logs while it shuts down (the adapter goes away) is left out
+function Add-PowerContext($Rows) {
+    $rows = @($Rows)
+    $wake = $null
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+        $r = $rows[$i]
+        if ($r.Tag -ne 'Питание') { $r; continue }   # 2026-12-09.2: .1 dropped every other line here
+        if ($r.Text -like 'Выход из сна*') { $wake = $r.Time; $r; continue }
+        if ($r.Text -like 'Windows запущена') { $wake = $null }
+        if ($r.Text -like 'Питание: от *') {
+            $down = $false
+            for ($j = $i + 1; $j -lt $rows.Count -and ($rows[$j].Time - $r.Time).TotalSeconds -le 15; $j++) {
+                if ($rows[$j].Text -eq 'Windows выключена') { $down = $true; break }
+            }
+            if ($down) { continue }
+            if ($wake -and ($r.Time - $wake).TotalSeconds -ge 0 -and ($r.Time - $wake).TotalSeconds -le 180) {
+                $r = [pscustomobject]@{ Time = $r.Time; Tag = $r.Tag; Text = "$($r.Text), через $([int]($r.Time - $wake).TotalSeconds) с после выхода из сна"; Once = $r.Once }
+            }
+        }
+        $r
+    }
+}
+
 # @{ Tag; Text } for an event that goes into the log, $null for the others. $S: the settings
 function Get-EventEntry($E, $S) {
     $p = "$($E.ProviderName)" -replace '^Microsoft-Windows-', ''
@@ -170,7 +211,7 @@ function Get-EventEntry($E, $S) {
         }
         if ($p -eq 'Kernel-General' -and $id -eq 12) { return @{ Tag = 'Питание'; Text = 'Windows запущена' } }
         if ($p -eq 'Kernel-General' -and $id -eq 13) { return @{ Tag = 'Питание'; Text = 'Windows выключена' } }
-        if ($p -eq 'User32' -and $id -eq 1074) { return @{ Tag = 'Питание'; Text = "Выключение или перезагрузка по запросу: $(& $first)" } }
+        if ($p -eq 'User32' -and $id -eq 1074) { return @{ Tag = 'Питание'; Text = Format-ShutdownRequest $E } }
     }
     if ($S.AppCrashes) {
         if ($p -eq 'Application Error' -and $id -eq 1000) {
@@ -229,7 +270,7 @@ function Get-NewEntries([DateTime]$Since, $S) {
         }
     }
     if ($S.Crashes) { foreach ($d in Get-DumpEntries $Since) { $rows.Add($d) } }
-    @($rows | Sort-Object Time)
+    @(Add-PowerContext @($rows | Sort-Object Time))
 }
 
 # ---------- the log ----------
