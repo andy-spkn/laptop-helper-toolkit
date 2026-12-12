@@ -1,4 +1,4 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-10.2
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-13.1
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
@@ -45,7 +45,7 @@
 param([switch]$Install, [switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-10.2'
+$Version = '2026-12-13.1'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -120,8 +120,9 @@ $SettingDefs = @{
         @{ Label = 'Сбои'; Path = 'Crashes'; Type = 'bool'; Help = 'Перезагрузки без нормального выключения, синие экраны, дампы памяти, нехватка памяти.' }
         @{ Label = 'Железо'; Path = 'Hardware'; Type = 'bool'; Help = 'Аппаратные ошибки WHEA (процессор, память, PCIe), сбросы видеодрайвера, ошибки диска и USB.' }
         @{ Label = 'Bluetooth и Wi-Fi'; Path = 'BtWifi'; Type = 'bool'; Help = 'Ошибки адаптеров MediaTek, подключения и отключения Wi-Fi.' }
-        @{ Label = 'Питание'; Path = 'Power'; Type = 'bool'; Help = 'Зарядка и батарея, сон и выход из сна, включение и выключение Windows.' }
+        @{ Label = 'Питание'; Path = 'Power'; Type = 'bool'; Help = 'Зарядка и батарея (с процентом заряда), сон и гибернация с их длительностью, включение и выключение Windows и кто его запросил.' }
         @{ Label = 'Падения программ'; Path = 'AppCrashes'; Type = 'bool'; Help = 'Программы, которые упали или зависли и были закрыты Windows.' }
+        @{ Label = 'Обновления'; Path = 'Updates'; Type = 'bool'; Help = 'Установленные обновления Windows и драйверов и ошибки их установки. Приложения из Store и базы Microsoft Defender не записываются.' }
     )
     CopilotBlocker = @(
         @{ Label = 'Проверять раз в, ч'; Path = 'IntervalHours'; Type = 'int'; Min = 1; Max = 168
@@ -188,6 +189,7 @@ $SettingsTemplates = @{
     BtWifi     = $true   # ошибки Bluetooth и Wi-Fi, подключения и отключения Wi-Fi
     Power      = $true   # сеть и батарея, сон и выход из сна, включение и выключение Windows
     AppCrashes = $true   # падения и зависания программ
+    Updates    = $true   # обновления Windows и драйверов: установленные и с ошибкой
 }
 '@
 }
@@ -527,7 +529,7 @@ function Get-FileVersion([string]$Path) {
 $ModuleInfo = [ordered]@{
     EnergySaver = @{ Name = 'G-Helper Energy Saver'; Help = 'Когда включается энергосбережение Windows или меняется питание (зарядка или батарея), переключает режим G-Helper и яркость экрана на ступень ниже или выше. Работает в фоне своей задачей Планировщика, включается и настраивается из меню.' }
     Cleanup     = @{ Name = 'Очистка мусора'; Help = 'Удаляет временные файлы Windows, распакованные установщики драйверов AMD и NVIDIA, кэш оптимизации доставки и другое — что именно, выбирается в настройках. Запускается из меню; там же можно посчитать, сколько места освободится.' }
-    Reports     = @{ Name = 'Отчёты'; Help = 'Собирает в общий лог утилиты важные события Windows: сбои и синие экраны, ошибки железа, диска, USB, Bluetooth и Wi-Fi, сон и питание, падения программ. Добавляет их раз в час и при открытии лога.' }
+    Reports     = @{ Name = 'Отчёты'; Help = 'Собирает в общий лог утилиты важные события Windows: сбои и синие экраны, ошибки железа, диска, USB, Bluetooth и Wi-Fi, сон, гибернацию и питание, обновления Windows и драйверов, падения программ. Добавляет их раз в час и при открытии лога.' }
     CopilotBlocker = @{ Name = 'Copilot Blocker'; Help = 'Удаляет приложение Copilot, которое Windows ставит заново сама. Проверяет при входе в Windows и затем каждые несколько часов (период — в настройках); если что-то удалило, показывает уведомление.' }
 }
 
@@ -1019,22 +1021,35 @@ function Install-Tray {
 
 # settings.psd1 that is missing is made from its template with the default values, for the utility and
 # every module that has its script. The first time (a new install) quietly; one that existed before
-# (listed in Logs\Settings.state) and is gone now was removed: made again, and that goes into the log.
-# Returns the files made
-function Repair-SettingsFiles {
+# (listed in Logs\Settings.state) and is gone now was removed: made again, and that goes into the log,
+# one line for all of them. A settings.psd1 that lacks a setting a newer version added gets it with its
+# default (Add-MissingSettings). -Defer: the log lines are kept in $script:StartNotes (at start they are
+# written after "Запущена"). Returns the files made
+$StartNotes = New-Object System.Collections.Generic.List[string]
+function Repair-SettingsFiles([switch]$Defer) {
     $made = @()
+    $removed = @()
+    $notes = @()
     $seen = @()
     try { if ([IO.File]::Exists($SettingsState)) { $seen = @([IO.File]::ReadAllLines($SettingsState) | Where-Object { $_ }) } } catch { }
     $want = @(@{ Id = 'Tray'; Path = $TraySettingsFile; Ok = $true }) + @($Modules.Keys | ForEach-Object {
         @{ Id = $_; Path = (Get-ModuleSettingsFile $_); Ok = [IO.File]::Exists((Get-ModuleFile $_)) } })
     foreach ($w in $want) {
-        if (-not $w.Ok -or [IO.File]::Exists($w.Path)) { continue }
+        if (-not $w.Ok) { continue }
+        if ([IO.File]::Exists($w.Path)) {
+            try { $added = @(Add-MissingSettings $w.Path $SettingsTemplates[$w.Id]) } catch { $added = @() }
+            if ($added.Count) { $notes += "Настройки ($(Get-SettingsName $w.Id)): добавлены новые со значениями по умолчанию: $($added -join ', ')" }
+            continue
+        }
         try {
             Write-NewTextFile $w.Path $SettingsTemplates[$w.Id]
             $made += $w.Path
-            if ($seen -contains $w.Path) { Write-TrayLog "Файл настроек был удалён, создан заново со значениями по умолчанию: $($w.Path)" }
-        } catch { Write-TrayLog "ОШИБКА: не удалось создать $($w.Path): $_" }
+            if ($seen -contains $w.Path) { $removed += Get-SettingsName $w.Id }
+        } catch { $notes += "ОШИБКА: не удалось создать $($w.Path): $_" }
     }
+    # 2026-12-13: one line for all (10.12 there were four lines of the same)
+    if ($removed.Count) { $notes = @("Файлы настроек были удалены, созданы заново со значениями по умолчанию: $($removed -join ', ')") + $notes }
+    foreach ($n in $notes) { if ($Defer) { $script:StartNotes.Add($n) } else { Write-TrayLog $n } }
     $now = @($want | Where-Object { [IO.File]::Exists($_.Path) } | ForEach-Object { $_.Path })
     $all = @(@($seen) + $now | Sort-Object -Unique)
     if (Compare-Object @($seen | Sort-Object -Unique) $all) {
@@ -1044,6 +1059,39 @@ function Repair-SettingsFiles {
         } catch { }
     }
     $made
+}
+
+# "Reports\settings.psd1" for a module, "settings.psd1 утилиты" for the main folder
+function Get-SettingsName([string]$Id) { if ($Id -eq 'Tray') { 'settings.psd1 утилиты' } else { "$($Modules[$Id])\settings.psd1" } }
+
+# The settings of the top table of $Template that the file at $Path lacks are added to it with their
+# line of the template (value and comment), before the closing brace. Returns the names added. Nothing
+# is written if the file does not parse or would not parse after it (the previous file stays as .bak)
+function Add-MissingSettings([string]$Path, [string]$Template) {
+    $file = Read-ScriptFile $Path
+    $parsed = Get-ScriptAst $file.Text
+    if ($parsed.Errors.Count) { return }
+    $table = Get-ValueExpression @($parsed.Ast.EndBlock.Statements)[0]
+    $tpl = Get-ValueExpression @((Get-ScriptAst $Template).Ast.EndBlock.Statements)[0]
+    if ($table -isnot [System.Management.Automation.Language.HashtableAst] -or $tpl -isnot [System.Management.Automation.Language.HashtableAst]) { return }
+    $have = @($table.KeyValuePairs | ForEach-Object { Get-KeyText $_.Item1 })
+    $tplLines = $Template -split "`r?`n"
+    $add = @(); $names = @()
+    foreach ($p in $tpl.KeyValuePairs) {
+        $k = Get-KeyText $p.Item1
+        if ($have -contains $k) { continue }
+        $names += $k
+        $add += $tplLines[$p.Item1.Extent.StartLineNumber - 1]   # the whole line: indent, value, comment
+    }
+    if (-not $names.Count) { return }
+    $nl = if ($file.Text -match "`r`n") { "`r`n" } else { "`n" }
+    $end = $table.Extent.EndOffset - 1                            # the closing brace
+    $lineStart = $file.Text.LastIndexOf("`n", [Math]::Max(0, $end - 1)) + 1
+    if ($file.Text.Substring($lineStart, $end - $lineStart).Trim()) { $lineStart = $end; $add = @('') + $add }   # "}" not on its own line
+    $new = $file.Text.Substring(0, $lineStart) + (($add -join $nl) + $nl) + $file.Text.Substring($lineStart)
+    if ((Get-ScriptAst $new).Errors.Count) { return }
+    Save-ScriptFile $Path $new $file.Encoding
+    $names
 }
 
 # The theme chosen in settings.psd1 of the main folder ('светлая' if there is none or it is unreadable)
@@ -1557,6 +1605,100 @@ namespace LaptopHelper
             return ChangeWindowMessageFilter(RegisterWindowMessage("TaskbarCreated"), 1 /* MSGFLT_ADD */);
         }
     }
+
+    // A line in the log when Windows shuts down, restarts or the user signs out (2026-12-13): the
+    // process is ended then without a chance to write anything. A hidden top-level window on a thread
+    // of its own gets WM_QUERYENDSESSION / WM_ENDSESSION from Windows; the line is written in the
+    // handler, before Windows ends the process. Logged: the line was written (nothing more to say)
+    public static class SessionEndLog
+    {
+        delegate IntPtr WndProcDelegate(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct WNDCLASS
+        {
+            public uint style; public IntPtr lpfnWndProc; public int cbClsExtra; public int cbWndExtra;
+            public IntPtr hInstance; public IntPtr hIcon; public IntPtr hCursor; public IntPtr hbrBackground;
+            public string lpszMenuName; public string lpszClassName;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int x; public int y; }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern ushort RegisterClassW(ref WNDCLASS wc);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowExW(uint exStyle, string cls, string name, uint style,
+            int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+        [DllImport("user32.dll")] static extern IntPtr DefWindowProcW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] static extern int GetMessageW(out MSG msg, IntPtr hwnd, uint min, uint max);
+        [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG msg);
+        [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref MSG msg);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+
+        static WndProcDelegate proc;   // kept in a field so the GC never frees it
+        static string logPath, prefix, shutdownText, logoffText;
+        public static volatile bool Logged;
+
+        // path: the log; prefix: "[Утилита] Закрыта: "; the two endings of the line
+        public static void Start(string path, string linePrefix, string shutdown, string logoff)
+        {
+            logPath = path; prefix = linePrefix; shutdownText = shutdown; logoffText = logoff;
+            proc = WndProc;
+            System.Threading.Thread t = new System.Threading.Thread(Run);
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        static void Run()
+        {
+            try
+            {
+                WNDCLASS wc = new WNDCLASS();
+                wc.lpfnWndProc = Marshal.GetFunctionPointerForDelegate(proc);
+                wc.hInstance = GetModuleHandleW(null);
+                wc.lpszClassName = "SessionEndLog" + System.Diagnostics.Process.GetCurrentProcess().Id;
+                RegisterClassW(ref wc);
+                // top-level (not message-only: those get no WM_ENDSESSION), never shown
+                IntPtr hwnd = CreateWindowExW(0, wc.lpszClassName, "", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+                if (hwnd == IntPtr.Zero) return;
+                MSG m;
+                while (GetMessageW(out m, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref m); DispatchMessageW(ref m); }
+            }
+            catch { }
+        }
+
+        static IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+        {
+            if (msg == 0x0011) return new IntPtr(1);   // WM_QUERYENDSESSION: never in the way
+            if (msg == 0x0016 && wParam != IntPtr.Zero && !Logged)   // WM_ENDSESSION, the session really ends
+            {
+                bool logoff = (lParam.ToInt64() & 0x80000000L) != 0;   // ENDSESSION_LOGOFF
+                Write(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + "  " + prefix + (logoff ? logoffText : shutdownText));
+                return IntPtr.Zero;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        // Appended as the scripts append (UTF-8, BOM in an empty file); a busy log is tried for 2 s
+        static void Write(string line)
+        {
+            byte[] bytes = new System.Text.UTF8Encoding(false).GetBytes(line + "\r\n");
+            for (int i = 0; i < 40; i++)
+            {
+                try
+                {
+                    using (System.IO.FileStream fs = new System.IO.FileStream(logPath, System.IO.FileMode.Append, System.IO.FileAccess.Write, System.IO.FileShare.Read))
+                    {
+                        if (fs.Length == 0) fs.Write(new byte[] { 0xEF, 0xBB, 0xBF }, 0, 3);
+                        fs.Write(bytes, 0, bytes.Length);
+                    }
+                    Logged = true;
+                    return;
+                }
+                catch (System.IO.IOException) { System.Threading.Thread.Sleep(50); }
+                catch { return; }
+            }
+        }
+    }
 }
 '@
 
@@ -2011,14 +2153,49 @@ function Invoke-ScriptAction($S, [string]$Action) {
     Update-Status
 }
 
+# A script running from a file older than the one now in its folder (2026-12-13: after the update of
+# 10.12 Energy Saver kept the old code until the next restart of Windows) is restarted, and that goes
+# into the log. The version it runs is its last "Запущен (версия X)" in the log; with none there, its
+# process started before the file was written. Periodic scripts start anew for every check: not them
+function Update-OutdatedScripts {
+    $tail = $null
+    foreach ($s in $Scripts) {
+        if ($s.Periodic) { continue }
+        $procs = @(Get-ScriptProcesses $s)
+        if (-not $procs.Count) { continue }
+        $path = Get-ScriptPath $s
+        $fileVer = Get-FileVersion $path
+        if ($null -eq $tail) { $tail = @(Read-LogTail $LogFile 3000) }
+        $runVer = $null
+        foreach ($l in $tail) { if ("$l" -match "\[$([regex]::Escape($s.LogTag))\] Запущен \(версия ([^)]+)\)") { $runVer = $Matches[1] } }
+        $why = $null
+        if ($runVer -and $fileVer) {
+            if ($runVer -ne $fileVer) { $why = "работал в версии $runVer, перезапущен с версией $fileVer" }
+        } else {
+            $started = $null
+            try { $started = @($procs | ForEach-Object { (Get-Process -Id ([int]$_.ProcessId) -ErrorAction Stop).StartTime } | Sort-Object)[0] } catch { }
+            if ($started -and $started -lt [IO.File]::GetLastWriteTime($path)) { $why = "был запущен до обновления файла, перезапущен$(if ($fileVer) { " с версией $fileVer" })" }
+        }
+        if (-not $why) { continue }
+        Restart-Script $s
+        Write-TrayLog "$($s.Name) $why"
+    }
+}
+
 function Edit-ScriptSettings($S) {
     $r = Show-Settings "Настройки: $($S.Name)" (Get-ModuleSettingsFile $S.Id) $SettingDefs[$S.Id] $SettingNotes[$S.Id]
     if (-not $r) { return }
     if ($S.Periodic) {
         $task = Get-TaskInfo $S.Task
         if ($task) {   # the period lives in the task: registered again (on/off kept)
-            Register-TaskFor $S -Disabled:("$($task.State)" -eq 'Disabled')
-            Write-TrayLog "$($S.Name): проверка раз в $(Get-TaskHours $S) ч"
+            $off = "$($task.State)" -eq 'Disabled'
+            Register-TaskFor $S -Disabled:$off
+            # a check right away with the new settings (2026-12-13: after turning Microsoft 365 Copilot
+            # on, the first check came 12 hours later)
+            if (-not $off) { Start-Script $S }
+            Write-TrayLog "$($S.Name): проверка раз в $(Get-TaskHours $S) ч$(if (-not $off) { ', проверка с новыми настройками запущена' })"
+            Show-Note $S.Name $(if ($off) { 'Настройки сохранены' } else { 'Настройки сохранены, проверка запущена' })
+            return
         }
         Show-Note $S.Name 'Настройки сохранены'
         return
@@ -2171,8 +2348,11 @@ function Update-Status {
     $Tray.Text = Format-TrayTip $now
 }
 
+# Closes the utility; $Why is its last line in the log (2026-12-13: one line, not "Закрыта из меню"
+# and then "Закрыта")
+$ExitWhy = $null
 function Exit-Tray([string]$Why) {
-    Write-TrayLog $Why
+    $script:ExitWhy = $Why
     $Tray.Visible = $false
     [System.Windows.Forms.Application]::Exit()
 }
@@ -2458,7 +2638,7 @@ function Build-Menu([switch]$Warm) {
     [void](Add-Item $Menu.Items 'Настройки утилиты...' { Invoke-Safely { Edit-TraySettings } })
     [void](Add-Item $Menu.Items 'Об утилите' { Invoke-Safely { $a = Get-AboutInfo; [void](Show-Dialog "Об утилите $AppName" $a.Text 'Information' -Heading $a.Heading -Rows $a.Rows -RowsTitle 'Модули:' -Tail $a.Tail -Extra (Get-AboutButtons)) } })
     Add-Separator $Menu.Items
-    [void](Add-Item $Menu.Items 'Закрыть утилиту' { Exit-Tray 'Закрыта из меню' })
+    [void](Add-Item $Menu.Items 'Закрыть утилиту' { Exit-Tray 'Закрыта из меню' })   # the one line of closing
     $itemsMs = $clock.ElapsedMilliseconds - $statesMs - $logMs
     $iconSize = [Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)
     $Menu.ImageScalingSize = [System.Drawing.Size]::new($iconSize, $iconSize)
@@ -2472,7 +2652,7 @@ function Build-Menu([switch]$Warm) {
 
 # ---------- run ----------
 
-[void](Repair-SettingsFiles)
+[void](Repair-SettingsFiles -Defer)
 $Theme = Get-TrayTheme
 $IconOk = New-TrayIcon ([System.Drawing.Color]::Empty)
 $IconWarn = New-TrayIcon ([System.Drawing.Color]::FromArgb(255, 232, 17, 35))
@@ -2524,7 +2704,7 @@ $StatusTimer.add_Tick({ Invoke-Quietly { Update-Status } })
 $ParentTimer = New-Object System.Windows.Forms.Timer
 $ParentTimer.Interval = 5000
 $ParentTimer.add_Tick({
-    if ($Parent -and $Parent.Name -eq 'conhost' -and -not (Test-ParentAlive $Parent)) { Exit-Tray 'Задача остановлена (её conhost завершён): утилита закрывается' }
+    if ($Parent -and $Parent.Name -eq 'conhost' -and -not (Test-ParentAlive $Parent)) { Exit-Tray 'Закрыта: задача остановлена (её conhost завершён)' }
 })
 
 # The menu is built once before the icon shows up (2026-12-09.5): the first build draws all icons,
@@ -2537,6 +2717,9 @@ $StatusTimer.Start()
 $ParentTimer.Start()
 $ReportTimer.Start()
 Write-TrayLog "Запущена (версия $Version)"   # only now: -Install waits for this line
+foreach ($n in $StartNotes) { Write-TrayLog $n }   # settings made again at start: after "Запущена" (2026-12-13)
+try { [LaptopHelper.SessionEndLog]::Start($LogFile, "[$LogTag] ", 'Закрыта: Windows выключается или перезагружается', 'Закрыта: выход из учётной записи') } catch { }
+Invoke-Quietly { Update-OutdatedScripts }
 
 [System.Windows.Forms.Application]::Run()
 
@@ -2544,4 +2727,4 @@ $ReportTimer.Stop(); $StatusTimer.Stop(); $ParentTimer.Stop()
 $Tray.Visible = $false
 $Tray.Dispose()
 try { $mutex.ReleaseMutex() } catch { }
-Write-TrayLog 'Закрыта'
+if (-not [LaptopHelper.SessionEndLog]::Logged) { Write-TrayLog $(if ($ExitWhy) { $ExitWhy } else { 'Закрыта' }) }

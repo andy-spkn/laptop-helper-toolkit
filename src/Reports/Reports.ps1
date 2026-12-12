@@ -1,21 +1,30 @@
-﻿# Reports.ps1 - version 2026-12-10.2
+﻿# Reports.ps1 - version 2026-12-13.1
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
 #   [Сбой]        reset without a normal shutdown (Kernel-Power 41, with the blue screen code if there
 #                 was one), unexpected shutdown (EventLog 6008), out of memory (Resource-Exhaustion 2004),
-#                 a new memory dump, WER LiveKernelEvent/BlueScreen reports (each signature only once:
-#                 Windows re-sends its old unsent queue many times a day). A WER report is sent later than
-#                 the crash: the line says what it was (a blue screen: dump in Minidump; a live dump
-#                 without a restart: LiveKernelReports), the code in words and when the crash was (from
-#                 the dump file), and stands at the time of the crash when that is known
+#                 a new memory dump, WER LiveKernelEvent/BlueScreen reports (each dump only once:
+#                 Windows re-sends its old unsent queue many times a day; what was written is kept in
+#                 Reports.known, so it does not come back after the log is cleared). A WER report is
+#                 sent later than the crash: the line says what it was (a blue screen: dump in Minidump;
+#                 a live dump without a restart: LiveKernelReports), the code in words and when the crash
+#                 was (from the dump file), and stands at the time of the crash when that is known and
+#                 not before the events already collected (a crash from before a clearing of the log
+#                 stands at the time the report came)
 #   [Синий экран] BugCheck 1001
 #   [Железо] [Видео] [Диск] [USB]  WHEA, video driver resets (Display 4101, nvlddmkm, amdkmdag),
-#                 NVMe/disk/NTFS errors (stornvme, storahci, disk, Ntfs), USB controller errors
+#                 NVMe/disk/NTFS errors (stornvme, storahci, disk, Ntfs), USB controller errors, a USB
+#                 device that keeps the laptop from sleeping deeply (USBHUB3 196, once a day)
 #   [Bluetooth] [Wi-Fi]  errors of the MediaTek MT7921 adapters (BTHUSB, mtk*), Wi-Fi connects and
 #                 disconnects (WLAN-AutoConfig 8001-8003)
-#   [Питание]     on charger / on battery, sleep and wake (with the wake source), Windows start and
-#                 shutdown, a shutdown or restart asked by a program (User32 1074)
+#   [Питание]     on charger / on battery (with the charge), sleep and wake with how long it slept
+#                 (Modern Standby: Kernel-Power 506/507; a wake or a sleep shorter than a minute is left
+#                 out), hibernation (Kernel-Power 42 with the hibernation state, back: Power-Troubleshooter
+#                 1), Windows start and shutdown, a shutdown or restart and who asked for it (User32 1074:
+#                 the Start menu, the lock screen, Windows Update or the program)
+#   [Обновления]  updates of Windows and drivers installed or failed (WindowsUpdateClient 19, 20);
+#                 apps of the Store and the definitions of Microsoft Defender are left out
 #   [Программа]   crashes and hangs of programs (Application Error 1000, Application Hang 1002)
 # The same event repeated in a row is one line ("×12, до 14:05:10"). Lines are kept in time order;
 # lines older than KeepDays days are removed.
@@ -26,6 +35,8 @@
 #                           rewrites it in time order with the file locked, they wait meanwhile)
 #   Reports.state           up to when the events are in the log. The utility writes it when the log
 #                           is cleared, so the older events are not brought back
+#   Reports.known           what is written only once (WER reports by their dump, the USB warning of a
+#                           day), kept when the log is cleared
 # The utility runs this script (with its admin rights) when the log is opened from the menu and once an
 # hour. By hand: powershell -NoProfile -ExecutionPolicy Bypass -File Reports.ps1 -Open (in an admin
 # terminal: without admin rights some events can not be read). Windows PowerShell 5.1.
@@ -33,7 +44,7 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-10.2'
+$Version = '2026-12-13.1'
 # The one log: Logs in the main folder of the utility (above this module's folder); %LOCALAPPDATA%
 # where that can not be made (so too when dot-sourced without a file)
 $LogDir = $env:LOCALAPPDATA
@@ -42,6 +53,7 @@ if ($PSScriptRoot) {
 }
 $LogFile = Join-Path $LogDir 'Laptop-Helper-Toolkit.log'
 $StateFile = Join-Path $LogDir 'Reports.state'
+$KnownFile = Join-Path $LogDir 'Reports.known'
 
 # Defaults; settings.psd1 in the module folder overrides them
 $DefaultSettings = @{
@@ -52,6 +64,7 @@ $DefaultSettings = @{
     BtWifi     = $true   # Bluetooth and Wi-Fi errors, Wi-Fi connects and disconnects
     Power      = $true   # charger / battery, sleep and wake, start and shutdown
     AppCrashes = $true   # crashes and hangs of programs
+    Updates    = $true   # updates of Windows and drivers installed or failed
 }
 
 # Settings: settings.psd1 next to this file (the utility changes it from its menu). A value that is
@@ -112,20 +125,46 @@ function ConvertTo-Number($Value) {
     [uint64]0
 }
 
-# User32 1074 as a short line: what was asked (restart / power off), by which program, for which
-# user, and the reason when Windows gives one. The first line of the event's text was cut at 220
-# characters and lost the reason (2026-12-09)
+# User32 1074 as a short line: what was asked (restart / power off), from where or by which program,
+# for which user, and the reason when Windows gives one. The first line of the event's text was cut at
+# 220 characters and lost the reason (2026-12-09). 2026-12-13: the usual ones in words (the Start
+# menu, the lock screen, Windows Update): "по запросу: StartMenuExperienceHost.exe, причина: Другое
+# (Незапланированное)" read like a fault; Windows itself cuts the reason of an update restart
+# ("...(Запланирован"), so for updates it is not shown
 function Format-ShutdownRequest($E) {
-    $proc = "$(Get-Prop $E 0)"; $reason = "$(Get-Prop $E 2)"; $type = "$(Get-Prop $E 4)"; $user = "$(Get-Prop $E 6)"
+    $proc = "$(Get-Prop $E 0)"; $reason = "$(Get-Prop $E 2)"; $code = ConvertTo-ReasonCode (Get-Prop $E 3); $type = "$(Get-Prop $E 4)"; $user = "$(Get-Prop $E 6)"
     if (-not $proc -and -not $type) { return "Выключение или перезагрузка по запросу: $(Get-FirstLine $E)" }
     $what = if ($type -match 'перезап|restart|перезагр') { 'Перезагрузка' } elseif ($type -match 'заверш|выключ|power ?off|shutdown') { 'Выключение' } else { "Выключение или перезагрузка ($type)" }
     $name = ($proc -replace '\s*\(.*$', '').Trim() -replace '^.*\\', ''
-    $text = "$what по запросу: $name"
     $user = $user -replace '^.*\\', ''
-    if ($user -and $user -notmatch '^(SYSTEM|СИСТЕМА)$') { $text += " ($user)" }
+    $who = if ($user -and $user -notmatch '^(SYSTEM|СИСТЕМА)$') { " ($user)" } else { '' }
     $reason = ($reason -replace '\s+', ' ').Trim()
-    if ($reason -and $reason -notmatch 'перечислен|не указан|No title for this reason') { $text += ", причина: $(Limit-Text $reason 80)" }
+    # Windows Update: its restart notification, the installer, or an operating system reason of a
+    # service pack, hotfix or security fix (major 0x00020000, minor 0x10-0x12)
+    $update = $name -match '^(MoNotificationUx|MusNotification|MusNotificationUx|TrustedInstaller|UsoClient)\.exe$' -or
+        ((($code -band 0x00FF0000) -eq 0x00020000) -and ($code -band 0xFFFF) -in 0x10, 0x11, 0x12)
+    if ($update) { return "$what для установки обновлений$who" }
+    if ($name -match '^StartMenuExperienceHost\.exe$') { return "$what из меню Пуск$who" }
+    if ($name -match '^winlogon\.exe$') { return "$what с экрана блокировки или Ctrl+Alt+Del$who" }
+    $text = "$what по запросу: $name$who"
+    if ($reason -and $reason -notmatch 'перечислен|не указан|No title for this reason') { $text += ", причина: $(Limit-Text (Repair-Reason $reason) 80)" }
     $text
+}
+
+# The reason code of User32 1074 ("0x80020010") as a number, 0 if none
+function ConvertTo-ReasonCode($Value) {
+    $n = [uint32]0
+    $s = "$Value".Trim()
+    if ($s -match '^0x([0-9a-fA-F]{1,8})$') { [void][uint32]::TryParse($Matches[1], [Globalization.NumberStyles]::HexNumber, $Invariant, [ref]$n) }
+    elseif ($s) { [void][uint32]::TryParse($s, [ref]$n) }
+    [int64]$n
+}
+
+# A reason Windows cut in the middle ("... (Запланирован"): the bracket is closed
+function Repair-Reason([string]$Reason) {
+    $r = $Reason -replace '\((Запланирован|Незапланирован)$', '($1о)'
+    if (([regex]::Matches($r, '\(')).Count -gt ([regex]::Matches($r, '\)')).Count) { $r += ')' }
+    $r
 }
 
 # Context for the power lines (2026-12-09): a change of the power source soon after waking is marked
@@ -137,7 +176,7 @@ function Add-PowerContext($Rows) {
     for ($i = 0; $i -lt $rows.Count; $i++) {
         $r = $rows[$i]
         if ($r.Tag -ne 'Питание') { $r; continue }   # 2026-12-09.2: .1 dropped every other line here
-        if ($r.Text -like 'Выход из сна*') { $wake = $r.Time; $r; continue }
+        if ($r.Text -like 'Выход из сна*' -or $r.Text -like 'Выход из гибернации*') { $wake = $r.Time; $r; continue }
         if ($r.Text -like 'Windows запущена') { $wake = $null }
         if ($r.Text -like 'Питание: от *') {
             $down = $false
@@ -146,11 +185,72 @@ function Add-PowerContext($Rows) {
             }
             if ($down) { continue }
             if ($wake -and ($r.Time - $wake).TotalSeconds -ge 0 -and ($r.Time - $wake).TotalSeconds -le 180) {
-                $r = [pscustomobject]@{ Time = $r.Time; Tag = $r.Tag; Text = "$($r.Text), через $([int]($r.Time - $wake).TotalSeconds) с после выхода из сна"; Once = $r.Once }
+                $r = [pscustomobject]@{ Time = $r.Time; Tag = $r.Tag; Text = "$($r.Text), через $([int]($r.Time - $wake).TotalSeconds) с после выхода из сна"; Once = $r.Once; Key = $r.Key; Kind = $r.Kind }
             }
         }
         $r
     }
+}
+
+# A row with another text (the rest kept)
+function Copy-Row($R, [string]$Text) {
+    [pscustomobject]@{ Time = $R.Time; Tag = $R.Tag; Text = $Text; Once = $R.Once; Key = $R.Key; Kind = $R.Kind; Source = $R.Source }
+}
+
+# Sleep and hibernation rows joined (2026-12-13). Modern Standby wakes the laptop for a moment many
+# times a night (a 507 and a 506 within a second) and passes through a short sleep on the way back from
+# hibernation: a wake or a sleep of up to a minute is left out together with its pair. A wake says how
+# long it slept, from the sleep in these rows or, if that came earlier, the last one in the log ($Last:
+# @{ Time; Hib } from Get-LastSleep). Power-Troubleshooter 1 right after a wake is the same wake: only
+# its wake source is added
+function Resolve-SleepRows($Rows, $Last) {
+    $rows = @($Rows)
+    $kinds = 'sleep', 'hibernate', 'wake', 'resume'
+    $idx = @(for ($i = 0; $i -lt $rows.Count; $i++) { if ($rows[$i].Kind -in $kinds) { $i } })
+    $drop = @{}
+    for ($k = 0; $k -lt $idx.Count - 1; $k++) {
+        $a = $rows[$idx[$k]]; $b = $rows[$idx[$k + 1]]
+        $pair = ($a.Kind -eq 'sleep' -and $b.Kind -eq 'wake') -or ($a.Kind -eq 'wake' -and $b.Kind -eq 'sleep')
+        if ($pair -and ($b.Time - $a.Time).TotalSeconds -le 60) { $drop[$idx[$k]] = $true; $drop[$idx[$k + 1]] = $true; $k++ }
+    }
+    $start = $Last
+    $woke = $null
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+        if ($drop.ContainsKey($i)) { continue }
+        $r = $rows[$i]
+        if ($r.Tag -eq 'Питание' -and $r.Text -eq 'Windows запущена') { $start = $null; $woke = $null; $r; continue }
+        switch ("$($r.Kind)") {
+            'sleep' { $start = @{ Time = $r.Time; Hib = $false }; $woke = $null; $r }
+            'hibernate' { $start = @{ Time = $r.Time; Hib = $true }; $woke = $null; $r }
+            { $_ -in 'wake', 'resume' } {
+                if ($woke -and ($r.Time - $woke.Time).TotalSeconds -le 10) {
+                    if ($r.Source) { $woke.Text = if ($woke.Text.EndsWith(')')) { $woke.Text.Substring(0, $woke.Text.Length - 1) + ", разбудил: $($r.Source))" } else { "$($woke.Text) (разбудил: $($r.Source))" } }
+                    continue
+                }
+                $hib = $start -and $start.Hib
+                $parts = @()
+                if ($start -and $r.Time -ge $start.Time) { $parts += "$(if ($hib) { 'в гибернации' } else { 'спал' }) $(Format-Duration ($r.Time - $start.Time))" }
+                if ($r.Source) { $parts += "разбудил: $($r.Source)" }
+                $text = $(if ($hib) { 'Выход из гибернации' } else { 'Выход из сна' }) + $(if ($parts.Count) { " ($($parts -join ', '))" } else { '' })
+                $woke = Copy-Row $r $text
+                $start = $null
+                $woke
+            }
+            default { $r }
+        }
+    }
+}
+
+# The sleep the log ends in: @{ Time; Hib } of its last "Уход в сон / в гибернацию" if no wake, start
+# or shutdown came after it; $null otherwise
+function Get-LastSleep([string[]]$Lines) {
+    $lines = @($Lines)
+    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+        if ("$($lines[$i])" -notmatch '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})  \[Питание\] (Уход в (сон|гибернацию)|Выход из |Windows запущена|Windows выключена)') { continue }
+        if ($Matches[2] -notlike 'Уход в*') { return $null }
+        return @{ Time = [DateTime]::ParseExact($Matches[1], $TimeFormat, $Invariant); Hib = ($Matches[3] -eq 'гибернацию') }
+    }
+    $null
 }
 
 # Stop codes in words (blue screens and live dumps that happen on this kind of laptop)
@@ -215,9 +315,72 @@ function Format-WerEntry($E, [string]$Name) {
     }
     if ($dump) { $text += ", дамп $($dump.Name)" }
     else { $sig = @(foreach ($k in 'P2', 'P3') { $v = Get-MessageField $E $k; if ($v) { "$k=$v" } }) -join ' '; if ($sig) { $text += " ($sig)" } }
-    $entry = @{ Tag = 'Сбой'; Text = $text; Once = $true }
+    $key = if ($dump) { "wer:$($dump.Name)" } else { "wer:$text" }
+    $entry = @{ Tag = 'Сбой'; Text = $text; Once = $true; Key = $key }
     if ($time) { $entry.Time = $time }
     $entry
+}
+
+# How long, in words: "6 ч 18 мин", "3 мин", "меньше минуты", "2 дн 4 ч"
+function Format-Duration([TimeSpan]$Span) {
+    if ($Span.TotalMinutes -lt 1) { return 'меньше минуты' }
+    if ($Span.TotalHours -lt 1) { return "$([int][Math]::Floor($Span.TotalMinutes)) мин" }
+    if ($Span.TotalDays -lt 1) { $m = $Span.Minutes; return "$($Span.Hours) ч" + $(if ($m) { " $m мин" } else { '' }) }
+    $h = $Span.Hours; "$([int][Math]::Floor($Span.TotalDays)) дн" + $(if ($h) { " $h ч" } else { '' })
+}
+
+# Why Windows went to sleep or hibernation (Kernel-Power 42, "Sleep Reason" of its text) in words,
+# $null if it does not say
+$SleepReasons = @{
+    'Button or Lid' = 'кнопка питания или крышка'
+    'Application API' = 'команда из Windows или программы'
+    'System Idle' = 'бездействие'
+    'Hibernate from Sleep - Fixed Timeout' = 'долгий сон перешёл в гибернацию'
+    'Battery' = 'низкий заряд батареи'
+    'Low Battery' = 'низкий заряд батареи'
+    'Critical Battery' = 'критический заряд батареи'
+}
+function Get-SleepReason($E) {
+    $r = Get-MessageField $E 'Sleep Reason', 'Причина перехода в спящий режим', 'Причина перехода в режим сна', 'Причина'
+    if (-not $r) { return $null }
+    $r = $r.Trim()
+    foreach ($k in $SleepReasons.Keys) { if ($r -eq $k) { return $SleepReasons[$k] } }
+    Limit-Text $r 80
+}
+
+# The update of WindowsUpdateClient 19/20: its title (the longest text among the event's values that
+# is not a code, a GUID or a number), $null if none
+function Get-UpdateTitle($E) {
+    $best = $null
+    try {
+        foreach ($p in @($E.Properties)) {
+            $v = "$($p.Value)".Trim()
+            if (-not $v -or $v -match '^(0x[0-9a-fA-F]+|\{?[0-9a-fA-F-]{36}\}?|\d+)$') { continue }
+            if (-not $best -or $v.Length -gt $best.Length) { $best = $v }
+        }
+    } catch { }
+    if (-not $best -and "$($E.Message)" -match '(?m)(?:update|обновлени[ея])\s*:\s*(.+?)\s*$') { $best = $Matches[1] }
+    $best
+}
+
+# Updates that are not written: apps of the Store (their ids: "9NMPJ99VJBWV-Microsoft.YourPhone") and
+# the definitions of Microsoft Defender (several a day)
+function Test-QuietUpdate([string]$Title) {
+    $Title -match '^[0-9A-Z]{12}-' -or $Title -match 'KB2267602|Security Intelligence|механизма обнаружения угроз|определени[йя] .*Defender'
+}
+
+# The error of WindowsUpdateClient 20 ("0x80073D02"), $null if not found
+function Get-UpdateError($E) {
+    if ("$($E.Message)" -match '(0x[0-9a-fA-F]{8})') { return '0x' + $Matches[1].Substring(2).ToUpperInvariant() }
+    try { foreach ($p in @($E.Properties)) { $v = "$($p.Value)".Trim(); if ($v -match '^0x[0-9a-fA-F]+$') { return '0x' + $v.Substring(2).ToUpperInvariant() } } } catch { }
+    $null
+}
+
+# The charge in % from Kernel-Power 105 (remaining and full capacity), $null if not given
+function Get-ChargePercent($E) {
+    $rest = ConvertTo-Number (Get-Prop $E 1); $full = ConvertTo-Number (Get-Prop $E 2)
+    if (-not $full -or $rest -gt $full * 1.05) { return $null }
+    [int][Math]::Min(100, [Math]::Round(100.0 * $rest / $full))
 }
 
 # @{ Tag; Text } for an event that goes into the log, $null for the others. $S: the settings
@@ -250,6 +413,10 @@ function Get-EventEntry($E, $S) {
         if (($p -eq 'Display' -and $id -eq 4101) -or ($p -match '^(nvlddmkm|amdkmdag|amdwddmg)$' -and $bad)) { return @{ Tag = 'Видео'; Text = "$p $id`: $(& $first)" } }
         if ($p -match '^(stornvme|storahci|disk|Ntfs)$' -and $bad) { return @{ Tag = 'Диск'; Text = "$p $id`: $(& $first)" } }
         if ($p -eq 'USBXHCI' -and $bad) { return @{ Tag = 'USB'; Text = "USBXHCI $id`: $(& $first)" } }
+        if ($p -eq 'USB-USBHUB3' -and $id -eq 196) {
+            # Windows writes it again and again while the device stays: once a day is enough
+            return @{ Tag = 'USB'; Text = 'USB-устройство мешает глубокому сну и тратит батарею во сне (USBHUB3 196); обычно это приёмник мыши или другое подключённое устройство'; Once = $true; Key = "usb196:$($E.TimeCreated.ToString('yyyy-MM-dd', $Invariant))" }
+        }
     }
     if ($S.BtWifi) {
         if ($p -eq 'BTHUSB' -and $bad) { return @{ Tag = 'Bluetooth'; Text = "BTHUSB $id`: $(& $first)" } }
@@ -269,16 +436,38 @@ function Get-EventEntry($E, $S) {
         if ($p -eq 'Kernel-Power' -and $id -eq 105) {
             $ac = Get-Prop $E 0
             $text = if ($null -eq $ac) { 'Смена источника питания' } elseif ([bool]$ac) { 'Питание: от сети' } else { 'Питание: от батареи' }
+            $pct = Get-ChargePercent $E
+            if ($null -ne $ac -and $null -ne $pct) { $text += " ($pct%)" }
             return @{ Tag = 'Питание'; Text = $text }
         }
-        if ($p -eq 'Kernel-Power' -and $id -eq 42) { return @{ Tag = 'Питание'; Text = 'Уход в сон' } }
+        # Sleep (2026-12-13): this laptop has Modern Standby - its sleep is Kernel-Power 506 (in) and
+        # 507 (out); 42 comes only for hibernation (the power button) and is followed by 107 (its time
+        # is not reliable: left out) and Power-Troubleshooter 1 when it is back. Resolve-SleepRows
+        # joins them: how long it slept, short wakes and sleeps left out
+        if ($p -eq 'Kernel-Power' -and $id -eq 506) { return @{ Tag = 'Питание'; Text = 'Уход в сон'; Kind = 'sleep' } }
+        if ($p -eq 'Kernel-Power' -and $id -eq 507) { return @{ Tag = 'Питание'; Text = 'Выход из сна'; Kind = 'wake' } }
+        if ($p -eq 'Kernel-Power' -and $id -eq 42) {
+            $state = ConvertTo-Number (Get-Prop $E 0)   # TargetState: 5 hibernation, 2-4 sleep S1-S3
+            $why = Get-SleepReason $E
+            $text = if ($state -eq 5) { 'Уход в гибернацию' } elseif ($state -ge 2 -and $state -le 4) { 'Уход в сон' } else { "Уход в сон или гибернацию (состояние $state)" }
+            if ($why) { $text += ", причина: $why" }
+            return @{ Tag = 'Питание'; Text = $text; Kind = $(if ($state -eq 5) { 'hibernate' } else { 'sleep' }) }
+        }
         if ($p -eq 'Power-Troubleshooter' -and $id -eq 1) {
             $src = Get-MessageField $E 'Источник выхода', 'Wake Source'
-            return @{ Tag = 'Питание'; Text = 'Выход из сна' + $(if ($src) { " (источник: $(Limit-Text $src 100))" } else { '' }) }
+            $src = if ($src -and $src -notmatch '^(Unknown|Неизвестно|Неизвестный|Нет данных|0)$') { Limit-Text $src 100 } else { $null }
+            return @{ Tag = 'Питание'; Text = 'Выход из сна'; Kind = 'resume'; Source = $src }
         }
         if ($p -eq 'Kernel-General' -and $id -eq 12) { return @{ Tag = 'Питание'; Text = 'Windows запущена' } }
         if ($p -eq 'Kernel-General' -and $id -eq 13) { return @{ Tag = 'Питание'; Text = 'Windows выключена' } }
         if ($p -eq 'User32' -and $id -eq 1074) { return @{ Tag = 'Питание'; Text = Format-ShutdownRequest $E } }
+    }
+    if ($S.Updates -and $p -eq 'WindowsUpdateClient' -and $id -in 19, 20) {
+        $title = Get-UpdateTitle $E
+        if (-not $title -or (Test-QuietUpdate $title)) { return $null }
+        if ($id -eq 19) { return @{ Tag = 'Обновления'; Text = "Установлено: $(Limit-Text $title 160)" } }
+        $err = Get-UpdateError $E
+        return @{ Tag = 'Обновления'; Text = "Не установилось: $(Limit-Text $title 160)" + $(if ($err) { ", ошибка $err" } else { '' }) }
     }
     if ($S.AppCrashes) {
         if ($p -eq 'Application Error' -and $id -eq 1000) {
@@ -307,7 +496,11 @@ $InfoProviders = 'Microsoft-Windows-Kernel-Power', 'Microsoft-Windows-Kernel-Gen
 function Get-Queries([DateTime]$Since, $S) {
     $time = Get-TimeXPath $Since
     $providers = @($InfoProviders | ForEach-Object { "@Name='$_'" }) -join ' or '
-    $q = @(@{ Log = 'System'; XPath = "*[System[$time and (Level=1 or Level=2 or Level=3 or Provider[$providers])]]" })
+    # and two informational events of other providers: a USB device that keeps the laptop from
+    # sleeping deeply, and the updates installed
+    $extra = "(Provider[@Name='Microsoft-Windows-USB-USBHUB3'] and EventID=196)"
+    if ($S.Updates) { $extra += " or (Provider[@Name='Microsoft-Windows-WindowsUpdateClient'] and (EventID=19 or EventID=20))" }
+    $q = @(@{ Log = 'System'; XPath = "*[System[$time and (Level=1 or Level=2 or Level=3 or Provider[$providers] or $extra)]]" })
     if ($S.Crashes -or $S.AppCrashes) { $q += @{ Log = 'Application'; XPath = "*[System[$time and (EventID=1000 or EventID=1001 or EventID=1002)]]" } }
     if ($S.BtWifi) { $q += @{ Log = 'Microsoft-Windows-WLAN-AutoConfig/Operational'; XPath = "*[System[$time and (EventID=8001 or EventID=8002 or EventID=8003)]]" } }
     $q
@@ -321,11 +514,15 @@ function Get-DumpEntries([DateTime]$Since) {
     foreach ($f in @(Get-ChildItem -LiteralPath $folders -Recurse -File -Filter '*.dmp' -ErrorAction SilentlyContinue)) {
         if ($f.LastWriteTime -lt $Since) { continue }
         $what = if ($f.FullName -match '(?i)\\LiveKernelReports\\') { 'Новый живой дамп (без перезагрузки)' } else { 'Новый дамп синего экрана' }
-        [pscustomobject]@{ Time = $f.LastWriteTime; Tag = 'Сбой'; Text = "${what}: $($f.FullName) ($([Math]::Round($f.Length / 1MB, 1)) МБ)"; Once = $false }
+        [pscustomobject]@{ Time = $f.LastWriteTime; Tag = 'Сбой'; Text = "${what}: $($f.FullName) ($([Math]::Round($f.Length / 1MB, 1)) МБ)"; Once = $false; Key = $null; Kind = $null; Source = $null }
     }
 }
 
-# Entries since $Since, in time order: @{ Time; Tag; Text; Once }
+# Entries since $Since, in time order: @{ Time; Tag; Text; Once; Key; Kind; Source }. An entry that
+# says its own time (a WER report: the time of the crash) stands there, unless that is before $Since:
+# then at the time of the event (2026-12-13: after a clearing of the log the crashes of 03.12 came
+# back above the line "Лог очищен"). Sleep and power lines are joined later, with the log
+# (Resolve-SleepRows, Add-PowerContext)
 function Get-NewEntries([DateTime]$Since, $S) {
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($q in Get-Queries $Since $S) {
@@ -334,11 +531,13 @@ function Get-NewEntries([DateTime]$Since, $S) {
         foreach ($e in $events) {
             if (-not $e) { continue }
             $entry = Get-EventEntry $e $S
-            if ($entry) { $rows.Add([pscustomobject]@{ Time = $(if ($entry.Time) { $entry.Time } else { $e.TimeCreated }); Tag = $entry.Tag; Text = $entry.Text; Once = [bool]$entry.Once }) }
+            if (-not $entry) { continue }
+            $time = if ($entry.Time -and $entry.Time -ge $Since) { $entry.Time } else { $e.TimeCreated }
+            $rows.Add([pscustomobject]@{ Time = $time; Tag = $entry.Tag; Text = $entry.Text; Once = [bool]$entry.Once; Key = $entry.Key; Kind = $entry.Kind; Source = $entry.Source })
         }
     }
     if ($S.Crashes) { foreach ($d in Get-DumpEntries $Since) { $rows.Add($d) } }
-    @(Add-PowerContext @($rows | Sort-Object Time))
+    @($rows | Sort-Object Time)
 }
 
 # ---------- the log ----------
@@ -346,14 +545,21 @@ function Get-NewEntries([DateTime]$Since, $S) {
 function Format-LogLine([DateTime]$Time, [string]$Tag, [string]$Text) { '{0}  [{1}] {2}' -f $Time.ToString($TimeFormat, $Invariant), $Tag, $Text }
 
 # Log lines for the entries: the same entry repeated in a row is one line with the count and the
-# time of the last one. Entries marked Once are left out if their text is in $Known already
+# time of the last one. Entries marked Once are left out if their Key (or text) is in $Known already;
+# the keys of the ones written are added to $script:NewKnown (kept in Reports.known)
+$NewKnown = New-Object System.Collections.Generic.List[string]
 function Format-Entries($Rows, $Known) {
     $seen = @{}
     foreach ($k in @($Known)) { if ($k) { $seen[$k] = $true } }
     $groups = New-Object System.Collections.Generic.List[object]
     foreach ($r in @($Rows)) {
         if (-not $r) { continue }
-        if ($r.Once) { if ($seen.ContainsKey($r.Text)) { continue }; $seen[$r.Text] = $true }
+        if ($r.Once) {
+            $key = if ($r.Key) { "$($r.Key)" } else { $r.Text }
+            if ($seen.ContainsKey($key) -or $seen.ContainsKey($r.Text)) { continue }
+            $seen[$key] = $true; $seen[$r.Text] = $true
+            $script:NewKnown.Add($key)
+        }
         $last = if ($groups.Count) { $groups[$groups.Count - 1] } else { $null }
         if ($last -and $last.Tag -eq $r.Tag -and $last.Text -eq $r.Text) { $last.Count++; $last.To = $r.Time; continue }
         $groups.Add([pscustomobject]@{ From = $r.Time; To = $r.Time; Tag = $r.Tag; Text = $r.Text; Count = 1 })
@@ -406,6 +612,23 @@ function Read-State {
 
 function Write-State([DateTime]$Time) { [IO.File]::WriteAllText($StateFile, $Time.ToUniversalTime().ToString('o', $Invariant)) }
 
+# Keys of what is written only once (Reports.known: "yyyy-MM-dd<Tab>key" a line)
+function Read-Known {
+    try { if ([IO.File]::Exists($KnownFile)) { return @([IO.File]::ReadAllLines($KnownFile) | ForEach-Object { ($_ -split "`t", 2)[-1] } | Where-Object { $_ }) } } catch { }
+    @()
+}
+
+# Adds keys to Reports.known; the last 1000 are kept
+function Add-Known([string[]]$Keys) {
+    if (-not @($Keys).Count) { return }
+    $old = @()
+    try { if ([IO.File]::Exists($KnownFile)) { $old = @([IO.File]::ReadAllLines($KnownFile) | Where-Object { $_ }) } } catch { }
+    $day = (Get-Date).ToString('yyyy-MM-dd', $Invariant)
+    $all = @($old) + @($Keys | ForEach-Object { "$day`t$_" })
+    if ($all.Count -gt 1000) { $all = $all[($all.Count - 1000)..($all.Count - 1)] }
+    [IO.File]::WriteAllLines($KnownFile, [string[]]$all, (New-Object Text.UTF8Encoding $true))
+}
+
 # The log opened for rewriting, locked: the others that append to it wait (they try again for 3 s).
 # Tried for up to 10 s; $null if it stays busy
 function Open-LogLocked {
@@ -444,12 +667,15 @@ function Update-ReportLog {
     if (-not $fs) { throw "лог занят другой программой больше 10 с: $LogFile" }
     try {
         $old = @(Read-LogLines $fs)
-        $new = @(Format-Entries $rows @(Get-KnownOnce $old))
+        $rows = @(Add-PowerContext @(Resolve-SleepRows $rows (Get-LastSleep $old)))
+        $script:NewKnown.Clear()
+        $new = @(Format-Entries $rows (@(Get-KnownOnce $old) + @(Read-Known)))
         if ($read.Note -and -not @($old | Where-Object { "$_".EndsWith($read.Note) }).Count) { $new = @(Format-LogLine $now 'Отчёты' $read.Note) + $new }
         $keepFrom = $now.Date.AddDays(-[Math]::Max(1, [int]$S.KeepDays))
         $all = @(Merge-LogLines $old $new $keepFrom)
         if ($new.Count -or $all.Count -ne $old.Count -or $fs.Length -eq 0) { Write-LogLines $fs $all }
     } finally { $fs.Dispose() }
+    try { Add-Known @($script:NewKnown) } catch { }
     Write-State $now
     [pscustomobject]@{ Added = $new.Count; Since = $since; LogFile = $LogFile }
 }

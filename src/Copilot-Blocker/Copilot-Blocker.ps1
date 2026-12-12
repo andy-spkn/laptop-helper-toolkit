@@ -1,4 +1,4 @@
-﻿# Copilot-Blocker.ps1 - version 2026-12-10.2
+﻿# Copilot-Blocker.ps1 - version 2026-12-13.1
 # Module "Copilot Blocker" of Laptop Helper Toolkit: Windows 11 Home installs the Copilot app again by
 # itself after it was removed (05.12.2026). Home has no AppLocker and the policy "Remove Microsoft
 # Copilot app" removes it only once, so this script removes it every time it finds it. One check per
@@ -17,7 +17,7 @@
 # to this file. Windows PowerShell 5.1.
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-10.2'
+$Version = '2026-12-13.1'
 
 # The one log of the utility: Logs in its main folder (the folder above this module's); where that can
 # not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)
@@ -90,10 +90,11 @@ $script:Errors = 0   # removals that failed in this run
 
 # The result line of a check
 function Format-Result([int]$Removed, [int]$Errors, $S) {
-    $what = if ($S.OfficeHub) { 'Copilot и Microsoft 365 Copilot' } else { 'Copilot' }
+    # 2026-12-13: "Copilot и Microsoft 365 Copilot не установлен" - two of them: "не установлены"
+    $what = if ($S.OfficeHub) { 'Copilot и Microsoft 365 Copilot не установлены' } else { 'Copilot не установлен' }
     if ($Errors) { return "Проверка: удалено $Removed, не удалось удалить $Errors (причины выше)" }
     if ($Removed) { return "Проверка: удалено $Removed" }
-    "Проверка: $what не установлен, удалять нечего"
+    "Проверка: $what, удалять нечего"
 }
 
 # One check: removes what is installed (for all users) and the provisioned copies. Returns the count removed

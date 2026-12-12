@@ -1,4 +1,4 @@
-﻿# GHelper-EnergySaver.ps1 - version 2026-12-10.2
+﻿# GHelper-EnergySaver.ps1 - version 2026-12-13.1
 # Windows Energy Saver lowers the G-Helper mode and the screen brightness by one step
 # (Modes in settings.psd1 next to this file; the defaults are below):
 #   plugged in: OFF -> Turbo, 100%      ON -> Balanced, 75%
@@ -13,7 +13,7 @@
 # Requires Windows PowerShell 5.1 (powershell.exe).
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-10.2'
+$Version = '2026-12-13.1'
 # The one log of the utility: Logs in its main folder (the folder above this module's); where that can
 # not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)
 $LogDir = $env:LOCALAPPDATA
@@ -204,6 +204,100 @@ public static class EnergySaverWatch
         return 0;
     }
 }
+
+// A line in the log when Windows shuts down, restarts or the user signs out (2026-12-13): the
+// process is ended then without a chance to write anything. A hidden top-level window on a thread
+// of its own gets WM_QUERYENDSESSION / WM_ENDSESSION from Windows; the line is written in the
+// handler, before Windows ends the process. Logged: the line was written (nothing more to say)
+public static class SessionEndLog
+{
+    delegate IntPtr WndProcDelegate(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WNDCLASS
+    {
+        public uint style; public IntPtr lpfnWndProc; public int cbClsExtra; public int cbWndExtra;
+        public IntPtr hInstance; public IntPtr hIcon; public IntPtr hCursor; public IntPtr hbrBackground;
+        public string lpszMenuName; public string lpszClassName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int x; public int y; }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern ushort RegisterClassW(ref WNDCLASS wc);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowExW(uint exStyle, string cls, string name, uint style,
+        int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll")] static extern IntPtr DefWindowProcW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern int GetMessageW(out MSG msg, IntPtr hwnd, uint min, uint max);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG msg);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref MSG msg);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+
+    static WndProcDelegate proc;   // kept in a field so the GC never frees it
+    static string logPath, prefix, shutdownText, logoffText;
+    public static volatile bool Logged;
+
+    // path: the log; prefix: "[Утилита] Закрыта: "; the two endings of the line
+    public static void Start(string path, string linePrefix, string shutdown, string logoff)
+    {
+        logPath = path; prefix = linePrefix; shutdownText = shutdown; logoffText = logoff;
+        proc = WndProc;
+        System.Threading.Thread t = new System.Threading.Thread(Run);
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    static void Run()
+    {
+        try
+        {
+            WNDCLASS wc = new WNDCLASS();
+            wc.lpfnWndProc = Marshal.GetFunctionPointerForDelegate(proc);
+            wc.hInstance = GetModuleHandleW(null);
+            wc.lpszClassName = "SessionEndLog" + System.Diagnostics.Process.GetCurrentProcess().Id;
+            RegisterClassW(ref wc);
+            // top-level (not message-only: those get no WM_ENDSESSION), never shown
+            IntPtr hwnd = CreateWindowExW(0, wc.lpszClassName, "", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+            if (hwnd == IntPtr.Zero) return;
+            MSG m;
+            while (GetMessageW(out m, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref m); DispatchMessageW(ref m); }
+        }
+        catch { }
+    }
+
+    static IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        if (msg == 0x0011) return new IntPtr(1);   // WM_QUERYENDSESSION: never in the way
+        if (msg == 0x0016 && wParam != IntPtr.Zero && !Logged)   // WM_ENDSESSION, the session really ends
+        {
+            bool logoff = (lParam.ToInt64() & 0x80000000L) != 0;   // ENDSESSION_LOGOFF
+            Write(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + "  " + prefix + (logoff ? logoffText : shutdownText));
+            return IntPtr.Zero;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    // Appended as the scripts append (UTF-8, BOM in an empty file); a busy log is tried for 2 s
+    static void Write(string line)
+    {
+        byte[] bytes = new System.Text.UTF8Encoding(false).GetBytes(line + "\r\n");
+        for (int i = 0; i < 40; i++)
+        {
+            try
+            {
+                using (System.IO.FileStream fs = new System.IO.FileStream(logPath, System.IO.FileMode.Append, System.IO.FileAccess.Write, System.IO.FileShare.Read))
+                {
+                    if (fs.Length == 0) fs.Write(new byte[] { 0xEF, 0xBB, 0xBF }, 0, 3);
+                    fs.Write(bytes, 0, bytes.Length);
+                }
+                Logged = true;
+                return;
+            }
+            catch (System.IO.IOException) { System.Threading.Thread.Sleep(50); }
+            catch { return; }
+        }
+    }
+}
 '@
 
 # G-Helper modes: id in its config.json and F-key of its Ctrl+Shift+Alt hotkey
@@ -261,6 +355,8 @@ $waited  = $false  # the mode had to wait for unlock
 
 [EnergySaverWatch]::Start()
 Write-Log "Запущен (версия $Version)"
+# a line when Windows shuts down or the user signs out (2026-12-13): the process is ended then
+try { [SessionEndLog]::Start($LogFile, '[Energy Saver] ', 'Остановлен: Windows выключается или перезагружается', 'Остановлен: выход из учётной записи') } catch { }
 if ($SettingsRead.Note) { Write-Log $SettingsRead.Note }
 
 while ($true) {

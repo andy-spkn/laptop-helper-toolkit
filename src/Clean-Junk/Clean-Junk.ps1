@@ -1,4 +1,4 @@
-﻿# Clean-Junk.ps1 - version 2026-12-10.2
+﻿# Clean-Junk.ps1 - version 2026-12-13.1
 # Removes Windows junk from drive C: (ASUS TUF A17), what is safe to remove without asking each time:
 #   - temporary files of the user (%TEMP%) and of Windows (C:\Windows\Temp);
 #   - unpacked driver installers: C:\AMD, C:\NVIDIA, C:\ProgramData\NVIDIA Corporation\Downloader;
@@ -28,7 +28,7 @@
 param([switch]$Preview, [switch]$Components)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-10.2'
+$Version = '2026-12-13.1'
 
 # Defaults; settings.psd1 in the module folder overrides them
 $DefaultSettings = @{
@@ -104,13 +104,21 @@ function Test-Elevated {
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# 1536 -> '1,5 КБ'; sizes as Explorer shows them (1 KB = 1024 bytes)
+# 1536 -> '2 КБ', 1026048 -> '0,98 МБ'; 1 KB = 1024 bytes as in Explorer. From 1000 of a unit on, the
+# next unit (2026-12-13: "1002 КБ" read badly)
 function Format-Size([double]$Bytes) {
     $ru = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
-    if ($Bytes -ge 1GB) { return ($Bytes / 1GB).ToString('0.##', $ru) + ' ГБ' }
-    if ($Bytes -ge 1MB) { return ($Bytes / 1MB).ToString('0.#', $ru) + ' МБ' }
-    if ($Bytes -ge 1KB) { return ($Bytes / 1KB).ToString('0', $ru) + ' КБ' }
+    if ($Bytes -ge 1000MB) { return ($Bytes / 1GB).ToString('0.##', $ru) + ' ГБ' }
+    if ($Bytes -ge 1000KB) { $mb = $Bytes / 1MB; return $mb.ToString($(if ($mb -lt 10) { '0.##' } else { '0.#' }), $ru) + ' МБ' }
+    if ($Bytes -ge 1000) { return ([Math]::Max(1, [Math]::Round($Bytes / 1KB))).ToString('0', $ru) + ' КБ' }
     "$([int64]$Bytes) Б"
+}
+
+# "1 файл", "3 файла", "32 файла", "11 файлов"
+function Format-Files([int]$N) {
+    $tail = $N % 100; $last = $N % 10
+    $word = if ($tail -ge 11 -and $tail -le 14) { 'файлов' } elseif ($last -eq 1) { 'файл' } elseif ($last -ge 2 -and $last -le 4) { 'файла' } else { 'файлов' }
+    "$N $word"
 }
 
 # Free space gained between two readings of the drive; never below 0 (other programs may write to C:
@@ -165,9 +173,10 @@ function Get-JunkItems([string]$Root, [DateTime]$Cutoff) {
     @{ Files = $files; Dirs = $dirs }
 }
 
-# Removes old files under the folders (or only counts them): @{ Found; Freed; Count; Skipped }
+# Removes old files under the folders (or only counts them): @{ Found; Freed; Count; Skipped;
+# SkippedBytes } (Skipped: files that could not be removed, SkippedBytes: their size)
 function Clear-Folders([string[]]$Paths, [DateTime]$Cutoff, [bool]$Count) {
-    $r = @{ Found = [int64]0; Freed = [int64]0; Count = 0; Skipped = 0 }
+    $r = @{ Found = [int64]0; Freed = [int64]0; Count = 0; Skipped = 0; SkippedBytes = [int64]0 }
     foreach ($root in @($Paths)) {
         if (-not $root) { continue }
         $items = Get-JunkItems $root $Cutoff
@@ -179,7 +188,7 @@ function Clear-Folders([string[]]$Paths, [DateTime]$Cutoff, [bool]$Count) {
                 if ($f.IsReadOnly) { $f.IsReadOnly = $false }
                 $f.Delete()
                 $r.Freed += $size; $r.Count++
-            } catch { $r.Skipped++ }   # open in a program, or no access
+            } catch { $r.Skipped++; $r.SkippedBytes += $size }   # open in a program, or no access
         }
         if ($Count) { continue }
         foreach ($d in $items.Dirs) {
@@ -218,7 +227,8 @@ function Invoke-Target($T, [DateTime]$Cutoff, [bool]$Count, [bool]$Elevated) {
         'files' {
             $r = Clear-Folders $T.Paths $Cutoff $Count
             $res.Found = $r.Found; $res.Freed = $r.Freed; $res.Skipped = $r.Skipped
-            if ($r.Skipped) { $res.Note = "занято или нет доступа: $($r.Skipped) файл(ов)" }
+            # how much stayed: the preview counts these too (10.12: 2,54 ГБ counted, 2,04 ГБ freed)
+            if ($r.Skipped) { $res.Note = "не удалось удалить $(Format-Files $r.Skipped), $(Format-Size $r.SkippedBytes): заняты или нет доступа" }
         }
         'delivery' {
             $res.Found = Get-FolderSize $T.Paths
