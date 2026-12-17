@@ -1,4 +1,4 @@
-﻿# Copilot-Blocker.ps1 - version 2026-12-13.1
+﻿# Copilot-Blocker.ps1 - version 2026-12-17.1
 # Module "Copilot Blocker" of Laptop Helper Toolkit: Windows 11 Home installs the Copilot app again by
 # itself after it was removed (05.12.2026). Home has no AppLocker and the policy "Remove Microsoft
 # Copilot app" removes it only once, so this script removes it every time it finds it. One check per
@@ -13,11 +13,11 @@
 #     nothing to remove (at most a few lines a day).
 # The task (highest privileges, hidden) is installed from the menu of the utility, which also changes
 # its period when IntervalHours is saved. By hand (admin terminal):
-# powershell -NoProfile -ExecutionPolicy Bypass -File Copilot-Blocker.ps1. Settings: settings.psd1 next
-# to this file. Windows PowerShell 5.1.
+# powershell -NoProfile -ExecutionPolicy Bypass -File Copilot-Blocker.ps1. Settings: section CopilotBlocker
+# of settings.psd1 in the main folder. Windows PowerShell 5.1.
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-13.1'
+$Version = '2026-12-17.1'
 
 # The one log of the utility: Logs in its main folder (the folder above this module's); where that can
 # not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)
@@ -51,22 +51,25 @@ function Write-Log([string]$Text) {
     [void](Add-UtilityLogLine $line)   # a failed log write must not stop the script
 }
 
-# Defaults; settings.psd1 in the module folder overrides them
+# Defaults; section CopilotBlocker of settings.psd1 in the main folder overrides them
 $DefaultSettings = @{
     IntervalHours   = 4       # the period of the task (the utility sets it; not used by this script)
     OfficeHub       = $false  # also remove "Microsoft 365 Copilot" (Microsoft.MicrosoftOfficeHub)
     Provisioned     = $true   # also remove the provisioned copy Windows installs it from again
 }
 
-# Settings: settings.psd1 next to this file (the utility changes it from its menu). A value that is
+# Settings: section CopilotBlocker of settings.psd1 in the main folder of the utility, one file for all its
+# settings (2026-12-17; the utility changes it from its menu). A value that is
 # missing there or is of another kind than its default keeps the default; a file that can not be
 # read leaves all defaults. Returns @{ Values; Note } (Note: what went wrong, for the log)
 function Read-ModuleSettings([hashtable]$Defaults) {
     $values = @{} + $Defaults
-    $file = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'settings.psd1' } else { $null }
+    $file = if ($PSScriptRoot) { Join-Path (Split-Path $PSScriptRoot) 'settings.psd1' } else { $null }
     if (-not $file -or -not [IO.File]::Exists($file)) { return @{ Values = $values; Note = 'settings.psd1 не найден, взяты значения по умолчанию' } }
     try { $data = Import-PowerShellDataFile -Path $file }
     catch { return @{ Values = $values; Note = "settings.psd1 не читается, взяты значения по умолчанию: $_" } }
+    $data = $data['CopilotBlocker']
+    if ($data -isnot [hashtable]) { return @{ Values = $values; Note = 'settings.psd1: нет раздела CopilotBlocker, взяты значения по умолчанию' } }
     $skipped = @()
     foreach ($k in @($Defaults.Keys)) {
         if (-not $data.ContainsKey($k)) { $skipped += $k; continue }
@@ -75,7 +78,7 @@ function Read-ModuleSettings([hashtable]$Defaults) {
             ($d -is [string] -and $v -is [string]) -or ($d -is [hashtable] -and $v -is [hashtable])
         if ($same) { $values[$k] = $v } else { $skipped += $k }
     }
-    $note = if ($skipped.Count) { "settings.psd1: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
+    $note = if ($skipped.Count) { "settings.psd1, раздел CopilotBlocker: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
     @{ Values = $values; Note = $note }
 }
 

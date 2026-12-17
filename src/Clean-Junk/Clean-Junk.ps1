@@ -1,4 +1,4 @@
-﻿# Clean-Junk.ps1 - version 2026-12-13.1
+﻿# Clean-Junk.ps1 - version 2026-12-17.1
 # Removes Windows junk from drive C: (ASUS TUF A17), what is safe to remove without asking each time:
 #   - temporary files of the user (%TEMP%) and of Windows (C:\Windows\Temp);
 #   - unpacked driver installers: C:\AMD, C:\NVIDIA, C:\ProgramData\NVIDIA Corporation\Downloader;
@@ -19,7 +19,7 @@
 # below are changed there too. Without admin rights C:\Windows\Temp, the driver installers and the
 # Delivery Optimization cache are skipped.
 # Log: the one log of the utility, Logs\Laptop-Helper-Toolkit.log in its main folder, lines [Очистка].
-# Settings: settings.psd1 in the module folder (the defaults are below).
+# Settings: section Cleanup of settings.psd1 in the main folder (the defaults are below).
 # Windows PowerShell 5.1.
 #
 # 2026-12-05.3: -Components fell with "Cannot convert ... to type System.Int32" after DISM had freed
@@ -28,9 +28,9 @@
 param([switch]$Preview, [switch]$Components)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-13.1'
+$Version = '2026-12-17.1'
 
-# Defaults; settings.psd1 in the module folder overrides them
+# Defaults; section Cleanup of settings.psd1 in the main folder overrides them
 $DefaultSettings = @{
     MinAgeHours       = 1        # files younger than this are left alone (0: all that are not open)
     UserTemp          = $true    # %TEMP%
@@ -76,15 +76,18 @@ function Write-JunkLog([string]$Text) {
     [void](Add-UtilityLogLine $line)
 }
 
-# Settings: settings.psd1 next to this file (the utility changes it from its menu). A value that is
+# Settings: section Cleanup of settings.psd1 in the main folder of the utility, one file for all its
+# settings (2026-12-17; the utility changes it from its menu). A value that is
 # missing there or is of another kind than its default keeps the default; a file that can not be
 # read leaves all defaults. Returns @{ Values; Note } (Note: what went wrong, for the log)
 function Read-ModuleSettings([hashtable]$Defaults) {
     $values = @{} + $Defaults
-    $file = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'settings.psd1' } else { $null }
+    $file = if ($PSScriptRoot) { Join-Path (Split-Path $PSScriptRoot) 'settings.psd1' } else { $null }
     if (-not $file -or -not [IO.File]::Exists($file)) { return @{ Values = $values; Note = 'settings.psd1 не найден, взяты значения по умолчанию' } }
     try { $data = Import-PowerShellDataFile -Path $file }
     catch { return @{ Values = $values; Note = "settings.psd1 не читается, взяты значения по умолчанию: $_" } }
+    $data = $data['Cleanup']
+    if ($data -isnot [hashtable]) { return @{ Values = $values; Note = 'settings.psd1: нет раздела Cleanup, взяты значения по умолчанию' } }
     $skipped = @()
     foreach ($k in @($Defaults.Keys)) {
         if (-not $data.ContainsKey($k)) { $skipped += $k; continue }
@@ -93,7 +96,7 @@ function Read-ModuleSettings([hashtable]$Defaults) {
             ($d -is [string] -and $v -is [string]) -or ($d -is [hashtable] -and $v -is [hashtable])
         if ($same) { $values[$k] = $v } else { $skipped += $k }
     }
-    $note = if ($skipped.Count) { "settings.psd1: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
+    $note = if ($skipped.Count) { "settings.psd1, раздел Cleanup: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
     @{ Values = $values; Note = $note }
 }
 
@@ -176,13 +179,19 @@ function Get-JunkItems([string]$Root, [DateTime]$Cutoff) {
 # Removes old files under the folders (or only counts them): @{ Found; Freed; Count; Skipped;
 # SkippedBytes } (Skipped: files that could not be removed, SkippedBytes: their size)
 function Clear-Folders([string[]]$Paths, [DateTime]$Cutoff, [bool]$Count) {
-    $r = @{ Found = [int64]0; Freed = [int64]0; Count = 0; Skipped = 0; SkippedBytes = [int64]0 }
+    $r = @{ Found = [int64]0; Freed = [int64]0; Count = 0; Skipped = 0; SkippedBytes = [int64]0; Top = @{} }
     foreach ($root in @($Paths)) {
         if (-not $root) { continue }
         $items = Get-JunkItems $root $Cutoff
+        $prefix = $root.TrimEnd('\') + '\'
         foreach ($f in $items.Files) {
             $size = [int64]$f.Length
             $r.Found += $size
+            # by the first folder (or file) under the root: what is big there (2026-12-17)
+            $rel = $f.FullName
+            if ($rel.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $rel = $rel.Substring($prefix.Length) }
+            $top = ($rel -split '\\')[0]
+            $r.Top[$top] = [int64]$r.Top[$top] + $size
             if ($Count) { continue }
             try {
                 if ($f.IsReadOnly) { $f.IsReadOnly = $false }
@@ -199,6 +208,24 @@ function Clear-Folders([string[]]$Paths, [DateTime]$Cutoff, [bool]$Count) {
         }
     }
     $r
+}
+
+# The 3 biggest of a folder's first-level items, 100 MB and more: "2xyjzuw4 1,59 ГБ, abr3cpk3.vmi
+# 174 МБ" ('' if none). For the log (2026-12-17): the preview counted 5,52 ГБ, the cleanup 9 s later
+# found 0,77 ГБ - now it shows what was there
+function Format-Top([hashtable]$Top) {
+    $big = @($Top.GetEnumerator() | Where-Object { $_.Value -ge 100MB } | Sort-Object Value -Descending | Select-Object -First 3)
+    @($big | ForEach-Object { "$($_.Key) $(Format-Size $_.Value)" }) -join ', '
+}
+
+# A target in a line of the log: "Временные файлы (%TEMP%) 2 ГБ (крупнее всего: …)" for the preview,
+# "… найдено 2 ГБ, удалено 0,3 ГБ (…)" for the cleanup
+function Format-TargetLog($R, [bool]$Count) {
+    $notes = @()
+    if ($R.Top) { $notes += "крупнее всего: $($R.Top)" }
+    if ($R.Note) { $notes += $R.Note }
+    $size = if ($Count) { Format-Size $R.Found } elseif ($R.Found -ne $R.Freed) { "найдено $(Format-Size $R.Found), удалено $(Format-Size $R.Freed)" } else { Format-Size $R.Freed }
+    "$($R.Name) $size$(if ($notes.Count) { " ($($notes -join '; '))" })"
 }
 
 function Get-FolderSize([string[]]$Paths) {
@@ -221,12 +248,13 @@ function Get-FreeSpace { try { [int64](Get-PSDrive ($env:SystemDrive.TrimEnd(':'
 
 # One target: @{ Name; Found; Freed; Skipped; Note }
 function Invoke-Target($T, [DateTime]$Cutoff, [bool]$Count, [bool]$Elevated) {
-    $res = @{ Name = $T.Name; Found = [int64]0; Freed = [int64]0; Skipped = 0; Note = '' }
+    $res = @{ Name = $T.Name; Found = [int64]0; Freed = [int64]0; Skipped = 0; Note = ''; Top = '' }
     if ($T.Admin -and -not $Elevated) { $res.Note = 'пропущено: нужны права администратора'; return $res }
     switch ($T.Kind) {
         'files' {
             $r = Clear-Folders $T.Paths $Cutoff $Count
             $res.Found = $r.Found; $res.Freed = $r.Freed; $res.Skipped = $r.Skipped
+            $res.Top = Format-Top $r.Top
             # how much stayed: the preview counts these too (10.12: 2,54 ГБ counted, 2,04 ГБ freed)
             if ($r.Skipped) { $res.Note = "не удалось удалить $(Format-Files $r.Skipped), $(Format-Size $r.SkippedBytes): заняты или нет доступа" }
         }
@@ -260,6 +288,7 @@ function Invoke-Cleanup([bool]$Count) {
         $r = Invoke-Target $t $cutoff $Count $elevated
         $shown = if ($Count) { Format-Size $r.Found } else { Format-Size $r.Freed }
         Write-Host " $shown$(if ($r.Note) { " ($($r.Note))" })"
+        if ($r.Top) { Write-Host "    крупнее всего: $($r.Top)" -ForegroundColor DarkGray }
         $results += $r
     }
     $total = [int64]0
@@ -292,11 +321,12 @@ try {
         Write-Host ''
         if ($Preview) {
             Write-Host "Можно освободить: $(Format-Size $s.Total). Свободно на ${env:SystemDrive} $(Format-Size $s.After)" -ForegroundColor Green
-            Write-JunkLog "Подсчёт: можно освободить $(Format-Size $s.Total)"
+            $parts = @($s.Results | ForEach-Object { Format-TargetLog $_ $true })
+            Write-JunkLog "Подсчёт: можно освободить $(Format-Size $s.Total): $($parts -join '; ')"
         } else {
             Write-Host "Освобождено: $(Format-Size $s.Total). Свободно на ${env:SystemDrive} $(Format-Size $s.Before) -> $(Format-Size $s.After)" -ForegroundColor Green
-            $parts = @($s.Results | ForEach-Object { "$($_.Name) $(Format-Size $_.Freed)$(if ($_.Note) { " ($($_.Note))" })" })
-            Write-JunkLog "Очищено $(Format-Size $s.Total): $($parts -join '; ')"
+            $parts = @($s.Results | ForEach-Object { Format-TargetLog $_ $false })
+            Write-JunkLog "Очищено $(Format-Size $s.Total), свободно на ${env:SystemDrive} $(Format-Size $s.Before) -> $(Format-Size $s.After): $($parts -join '; ')"
         }
         if (-not $s.Elevated) { Write-Host 'Без прав администратора часть пунктов пропущена.' -ForegroundColor Yellow }
     }

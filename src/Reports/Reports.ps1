@@ -1,4 +1,4 @@
-﻿# Reports.ps1 - version 2026-12-13.1
+﻿# Reports.ps1 - version 2026-12-17.1
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
@@ -29,8 +29,8 @@
 # The same event repeated in a row is one line ("×12, до 14:05:10"). Lines are kept in time order;
 # lines older than KeepDays days are removed.
 #
-# Module folder: C:\Program Files\Laptop Helper Toolkit\Reports - this file and settings.psd1 (what to
-# collect; changed from the menu of the utility: Отчёты -> Настройки...). In Logs of the main folder:
+# Module folder: C:\Program Files\Laptop Helper Toolkit\Reports - this file; its settings (what to
+# collect: section Reports of settings.psd1 in the main folder; changed from the menu of the utility: Отчёты -> Настройки...). In Logs of the main folder:
 #   Laptop-Helper-Toolkit.log  the log (the utility, Energy Saver and the cleanup append to it; this script
 #                           rewrites it in time order with the file locked, they wait meanwhile)
 #   Reports.state           up to when the events are in the log. The utility writes it when the log
@@ -44,7 +44,7 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-13.1'
+$Version = '2026-12-17.1'
 # The one log: Logs in the main folder of the utility (above this module's folder); %LOCALAPPDATA%
 # where that can not be made (so too when dot-sourced without a file)
 $LogDir = $env:LOCALAPPDATA
@@ -55,7 +55,7 @@ $LogFile = Join-Path $LogDir 'Laptop-Helper-Toolkit.log'
 $StateFile = Join-Path $LogDir 'Reports.state'
 $KnownFile = Join-Path $LogDir 'Reports.known'
 
-# Defaults; settings.psd1 in the module folder overrides them
+# Defaults; section Reports of settings.psd1 in the main folder overrides them
 $DefaultSettings = @{
     FirstDays  = 7       # with no Reports.state (first run, the state removed): events of this many days
     KeepDays   = 90      # lines older than this many days are removed
@@ -67,15 +67,18 @@ $DefaultSettings = @{
     Updates    = $true   # updates of Windows and drivers installed or failed
 }
 
-# Settings: settings.psd1 next to this file (the utility changes it from its menu). A value that is
+# Settings: section Reports of settings.psd1 in the main folder of the utility, one file for all its
+# settings (2026-12-17; the utility changes it from its menu). A value that is
 # missing there or is of another kind than its default keeps the default; a file that can not be
 # read leaves all defaults. Returns @{ Values; Note } (Note: what went wrong, for the log)
 function Read-ModuleSettings([hashtable]$Defaults) {
     $values = @{} + $Defaults
-    $file = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'settings.psd1' } else { $null }
+    $file = if ($PSScriptRoot) { Join-Path (Split-Path $PSScriptRoot) 'settings.psd1' } else { $null }
     if (-not $file -or -not [IO.File]::Exists($file)) { return @{ Values = $values; Note = 'settings.psd1 не найден, взяты значения по умолчанию' } }
     try { $data = Import-PowerShellDataFile -Path $file }
     catch { return @{ Values = $values; Note = "settings.psd1 не читается, взяты значения по умолчанию: $_" } }
+    $data = $data['Reports']
+    if ($data -isnot [hashtable]) { return @{ Values = $values; Note = 'settings.psd1: нет раздела Reports, взяты значения по умолчанию' } }
     $skipped = @()
     foreach ($k in @($Defaults.Keys)) {
         if (-not $data.ContainsKey($k)) { $skipped += $k; continue }
@@ -84,7 +87,7 @@ function Read-ModuleSettings([hashtable]$Defaults) {
             ($d -is [string] -and $v -is [string]) -or ($d -is [hashtable] -and $v -is [hashtable])
         if ($same) { $values[$k] = $v } else { $skipped += $k }
     }
-    $note = if ($skipped.Count) { "settings.psd1: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
+    $note = if ($skipped.Count) { "settings.psd1, раздел Reports: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
     @{ Values = $values; Note = $note }
 }
 
@@ -206,7 +209,16 @@ function Copy-Row($R, [string]$Text) {
 function Resolve-SleepRows($Rows, $Last) {
     $rows = @($Rows)
     $kinds = 'sleep', 'hibernate', 'wake', 'resume'
-    $idx = @(for ($i = 0; $i -lt $rows.Count; $i++) { if ($rows[$i].Kind -in $kinds) { $i } })
+    # a wake within 10 s of a Power-Troubleshooter 1 is the same wake (2026-12-17: the 507 "Lid" right
+    # after hibernation was paired with the next sleep and both were lost): it takes no part in pairing
+    $merged = @{}
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+        if ($rows[$i].Kind -ne 'resume') { continue }
+        for ($j = 0; $j -lt $rows.Count; $j++) {
+            if ($rows[$j].Kind -eq 'wake' -and [Math]::Abs(($rows[$j].Time - $rows[$i].Time).TotalSeconds) -le 10) { $merged[$j] = $true }
+        }
+    }
+    $idx = @(for ($i = 0; $i -lt $rows.Count; $i++) { if ($rows[$i].Kind -in $kinds -and -not $merged.ContainsKey($i)) { $i } })
     $drop = @{}
     for ($k = 0; $k -lt $idx.Count - 1; $k++) {
         $a = $rows[$idx[$k]]; $b = $rows[$idx[$k + 1]]
@@ -221,10 +233,15 @@ function Resolve-SleepRows($Rows, $Last) {
         if ($r.Tag -eq 'Питание' -and $r.Text -eq 'Windows запущена') { $start = $null; $woke = $null; $r; continue }
         switch ("$($r.Kind)") {
             'sleep' { $start = @{ Time = $r.Time; Hib = $false }; $woke = $null; $r }
-            'hibernate' { $start = @{ Time = $r.Time; Hib = $true }; $woke = $null; $r }
+            'hibernate' {
+                # 2026-12-17: from sleep, how long it slept first ("Гибернация после" counts from the
+                # sleep; with the screen going out by itself the laptop sleeps only after "Сон после")
+                if ($start -and -not $start.Hib -and $r.Time -ge $start.Time -and $r.Text -notmatch 'после .* сна\)?$') { $r = Copy-Row $r "$($r.Text), после $(Format-Duration ($r.Time - $start.Time)) сна" }
+                $start = @{ Time = $r.Time; Hib = $true }; $woke = $null; $r
+            }
             { $_ -in 'wake', 'resume' } {
-                if ($woke -and ($r.Time - $woke.Time).TotalSeconds -le 10) {
-                    if ($r.Source) { $woke.Text = if ($woke.Text.EndsWith(')')) { $woke.Text.Substring(0, $woke.Text.Length - 1) + ", разбудил: $($r.Source))" } else { "$($woke.Text) (разбудил: $($r.Source))" } }
+                if ($woke -and [Math]::Abs(($r.Time - $woke.Time).TotalSeconds) -le 10) {
+                    if ($r.Source -and $woke.Text -notmatch 'разбудил:') { $woke.Text = if ($woke.Text.EndsWith(')')) { $woke.Text.Substring(0, $woke.Text.Length - 1) + ", разбудил: $($r.Source))" } else { "$($woke.Text) (разбудил: $($r.Source))" } }
                     continue
                 }
                 $hib = $start -and $start.Hib
@@ -327,6 +344,58 @@ function Format-Duration([TimeSpan]$Span) {
     if ($Span.TotalHours -lt 1) { return "$([int][Math]::Floor($Span.TotalMinutes)) мин" }
     if ($Span.TotalDays -lt 1) { $m = $Span.Minutes; return "$($Span.Hours) ч" + $(if ($m) { " $m мин" } else { '' }) }
     $h = $Span.Hours; "$([int][Math]::Floor($Span.TotalDays)) дн" + $(if ($h) { " $h ч" } else { '' })
+}
+
+# "Reason" of Kernel-Power 506/507 ("The system is entering Modern Standby Reason: Idle Timeout."),
+# $null if none
+function Get-StandbyReason($E) {
+    $m = "$($E.Message)"
+    if ($m -match '(?:Reason|Причина)\s*:\s*([^\r\n]+?)\.?\s*$') { return $Matches[1].Trim() }
+    if ($m -match '(?:Reason|Причина)\s*:\s*([^\r\n]+?)\.?\s*(\r?\n|$)') { return $Matches[1].Trim() }
+    $null
+}
+
+# Reasons of entering and leaving Modern Standby that are Windows' own, not the user's (2026-12-17,
+# journal of 13.12): the battery budget of standby, the display burst on a change of power, and the
+# passage to hibernation and back
+function Test-InternalStandby([string]$Reason) {
+    $Reason -match '(?i)Austerity|Battery Drain Budget|Display Burst|Sleep, Hibernate|Hibernate, or Shutdown|Sleep, Hibernate, or Shutdown'
+}
+
+$StandbyReasons = @{
+    'Idle Timeout' = 'бездействие'
+    'Lid' = 'крышка'
+    'Power Button' = 'кнопка питания'
+    'Sleep Button' = 'клавиша сна'
+    'Input Keyboard' = 'клавиатура'
+    'Input Mouse' = 'мышь'
+    'Input Touchpad' = 'тачпад'
+    'Input Pen' = 'перо'
+    'Input Touch' = 'сенсорный экран'
+    'Input Accelerometer' = 'датчик движения'
+    'Application API' = 'команда из Windows или программы'
+    'Remote Desktop' = 'удалённый рабочий стол'
+    'Settings Change' = 'смена настроек питания'
+    'User Presence Change' = 'датчик присутствия'
+    'External Monitor' = 'внешний монитор'
+    'AC/DC Power Source' = 'смена питания'
+}
+function Format-StandbyReason([string]$Reason) {
+    foreach ($k in $StandbyReasons.Keys) { if ($Reason -eq $k) { return $StandbyReasons[$k] } }
+    Limit-Text $Reason 60
+}
+
+# A time of Power-Troubleshooter 1 ("Wake Time: 2026-12-13T20:50:18.6399386Z", with invisible marks
+# around the digits) as local time, $null if not found
+function Get-TroubleshooterTime($E, [string[]]$Names) {
+    $m = ("$($E.Message)" -replace '[\u200e\u200f\u202a-\u202e]', '')
+    foreach ($n in $Names) {
+        if ($m -match "$([regex]::Escape($n))\s*:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})") {
+            $t = [DateTime]::ParseExact($Matches[1], 'yyyy-MM-ddTHH:mm:ss', $Invariant, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
+            return [DateTime]::SpecifyKind($t, [DateTimeKind]::Utc).ToLocalTime()
+        }
+    }
+    $null
 }
 
 # Why Windows went to sleep or hibernation (Kernel-Power 42, "Sleep Reason" of its text) in words,
@@ -444,8 +513,17 @@ function Get-EventEntry($E, $S) {
         # 507 (out); 42 comes only for hibernation (the power button) and is followed by 107 (its time
         # is not reliable: left out) and Power-Troubleshooter 1 when it is back. Resolve-SleepRows
         # joins them: how long it slept, short wakes and sleeps left out
-        if ($p -eq 'Kernel-Power' -and $id -eq 506) { return @{ Tag = 'Питание'; Text = 'Уход в сон'; Kind = 'sleep' } }
-        if ($p -eq 'Kernel-Power' -and $id -eq 507) { return @{ Tag = 'Питание'; Text = 'Выход из сна'; Kind = 'wake' } }
+        # 2026-12-17: by the "Reason" of 506/507. Windows leaves and enters Modern Standby on its own
+        # (battery budget, display burst) and on the way to hibernation and back ("Sleep, Hibernate, or
+        # Shutdown"): no sleep and no wake for the user, left out. The reason of a 507 is who woke it
+        # (Power-Troubleshooter says Unknown on this laptop)
+        if ($p -eq 'Kernel-Power' -and $id -in 506, 507) {
+            $why = Get-StandbyReason $E
+            if ($why -and (Test-InternalStandby $why)) { return $null }
+            $said = if ($why) { Format-StandbyReason $why } else { $null }
+            if ($id -eq 506) { return @{ Tag = 'Питание'; Text = 'Уход в сон' + $(if ($said) { " ($said)" } else { '' }); Kind = 'sleep' } }
+            return @{ Tag = 'Питание'; Text = 'Выход из сна'; Kind = 'wake'; Source = $said }
+        }
         if ($p -eq 'Kernel-Power' -and $id -eq 42) {
             $state = ConvertTo-Number (Get-Prop $E 0)   # TargetState: 5 hibernation, 2-4 sleep S1-S3
             $why = Get-SleepReason $E
@@ -456,7 +534,9 @@ function Get-EventEntry($E, $S) {
         if ($p -eq 'Power-Troubleshooter' -and $id -eq 1) {
             $src = Get-MessageField $E 'Источник выхода', 'Wake Source'
             $src = if ($src -and $src -notmatch '^(Unknown|Неизвестно|Неизвестный|Нет данных|0)$') { Limit-Text $src 100 } else { $null }
-            return @{ Tag = 'Питание'; Text = 'Выход из сна'; Kind = 'resume'; Source = $src }
+            # 2026-12-17: the real time of waking is its Wake Time: the event itself may come seconds
+            # later, and 107 after hibernation carries the time before it (21:49:47 for a wake at 00:50:18)
+            return @{ Tag = 'Питание'; Text = 'Выход из сна'; Kind = 'resume'; Source = $src; Time = (Get-TroubleshooterTime $E 'Wake Time', 'Время выхода') }
         }
         if ($p -eq 'Kernel-General' -and $id -eq 12) { return @{ Tag = 'Питание'; Text = 'Windows запущена' } }
         if ($p -eq 'Kernel-General' -and $id -eq 13) { return @{ Tag = 'Питание'; Text = 'Windows выключена' } }

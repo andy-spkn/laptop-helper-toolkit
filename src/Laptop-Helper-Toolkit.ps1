@@ -1,4 +1,4 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-13.1
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-17.1
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
@@ -26,16 +26,16 @@
 #
 # Layout, C:\Program Files\Laptop Helper Toolkit (only admins can change files there; the utility and
 # Energy Saver run with admin rights):
-#   Laptop-Helper-Toolkit.ps1, settings.psd1 (the theme), Logs\Laptop-Helper-Toolkit.log (the one log),
-#     Logs\Reports.state (up to when the events of Windows are in it)
-#   <module>\<module>.ps1 and <module>\settings.psd1 for every module: GHelper-EnergySaver, Clean-Junk,
-#     Reports.
+#   Laptop-Helper-Toolkit.ps1, settings.psd1 (all settings: a section for the utility and one for every
+#     module, 2026-12-17), Logs\Laptop-Helper-Toolkit.log (the one log), Logs\Reports.state (up to when
+#     the events of Windows are in it)
+#   <module>\<module>.ps1 for every module: GHelper-EnergySaver, Clean-Junk, Reports, Copilot-Blocker.
 #   Settings are changed in settings.psd1: only the value is replaced (found by the PowerShell parser:
 #   comments and the rest stay), the result must parse and hold exactly the new values, the previous
-#   file stays as .bak; a running script is restarted to take them. A script reads its settings.psd1
-#   at start and keeps its own defaults for what is missing there.
+#   file stays as .bak; a running script is restarted to take them. A script reads its section of
+#   settings.psd1 at start and keeps its own defaults for what is missing there.
 #
-#   -Install    (elevated terminal) unblocks the scripts, makes the missing settings.psd1, points the
+#   -Install    (elevated terminal) unblocks the scripts, makes settings.psd1 if missing, points the
 #               tasks of the modules to their files (on/off kept, started again if they ran),
 #               registers "Laptop Helper Toolkit" (at logon, highest privileges, through conhost so that no
 #               window shows) and starts it. Run it again after every update.
@@ -45,15 +45,16 @@
 param([switch]$Install, [switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-13.1'
+$Version = '2026-12-17.1'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
-$Theme = 'светлая'                 # theme of the menu and windows; the chosen one is in settings.psd1 of this folder
+$Theme = 'светлая'                 # theme of the menu and windows; the chosen one is in settings.psd1 (section Utility)
 $TraySettingsFile = Join-Path $Dir 'settings.psd1'
 $TrayTask = 'Laptop Helper Toolkit'
 
-# Modules: Id -> folder (and script name without .ps1). A module folder holds its script and settings.psd1
+# Modules: Id -> folder (and script name without .ps1). A module folder holds its script; its settings
+# are a section of settings.psd1 in this folder
 $Modules = [ordered]@{
     EnergySaver = 'GHelper-EnergySaver'
     Cleanup     = 'Clean-Junk'
@@ -62,14 +63,14 @@ $Modules = [ordered]@{
 }
 function Get-ModuleDir([string]$Id) { Join-Path $Dir $Modules[$Id] }
 function Get-ModuleFile([string]$Id) { Join-Path (Get-ModuleDir $Id) "$($Modules[$Id]).ps1" }
-function Get-ModuleSettingsFile([string]$Id) { Join-Path (Get-ModuleDir $Id) 'settings.psd1' }
+function Get-ModuleSettingsFile([string]$Id) { $TraySettingsFile }   # one file for all (2026-12-17)
 
 # The one log of everything (the utility, the modules, the events of Windows), in Logs of this folder;
 # Reports.state: up to when the events of Windows are in it
 $LogDir = Join-Path $Dir 'Logs'
 $LogFile = Join-Path $LogDir 'Laptop-Helper-Toolkit.log'
 $ReportState = Join-Path $LogDir 'Reports.state'
-$SettingsState = Join-Path $LogDir 'Settings.state'   # settings.psd1 files that existed: one missing later was removed
+$SettingsState = Join-Path $LogDir 'Settings.state'   # settings.psd1 existed: missing later, it was removed
 $LogTag = 'Утилита'
 
 # The scripts with a task at logon: menu name, task, module, its tag in the one log, run level for a new task
@@ -81,8 +82,8 @@ $Scripts = @(
        File = 'Copilot-Blocker.ps1'; LogTag = 'Copilot Blocker'; RunLevel = 'Highest'; Periodic = $true; HoursPath = 'IntervalHours'; DefaultHours = 4 }
 )
 
-# Settings that can be changed, in settings.psd1 of a module (of this folder for the utility). Path:
-# keys from the top table of the file; Index: element of an array value ('Turbo', 100).
+# Settings that can be changed, in settings.psd1 of this folder. Path: keys from the section of the
+# utility or the module (added below: $SettingSections); Index: element of an array value ('Turbo', 100).
 # Header: a caption line in the settings window. Special: not in a file
 $ModeChoices = @('Turbo', 'Balanced', 'Silent')
 $SettingDefs = @{
@@ -138,61 +139,65 @@ $SettingDefs = @{
     )
 }
 
-# settings.psd1 written when a module has none (the values are the defaults of the scripts)
-$SettingsTemplates = @{
-    Tray = @'
-# Настройки Laptop Helper Toolkit (Laptop-Helper-Toolkit.ps1). Меняются в меню значка: «Настройки утилиты...».
-@{
-    Theme = 'светлая'   # тема меню и окон: 'светлая' или 'тёмная'
+# All settings in one file, settings.psd1 of this folder (2026-12-17; before, every module had its own
+# in its folder): a section per module. The keys of a definition's Path are inside its section
+$SettingSections = @{ Tray = 'Utility'; EnergySaver = 'EnergySaver'; Cleanup = 'Cleanup'; Reports = 'Reports'; CopilotBlocker = 'CopilotBlocker' }
+foreach ($id in @($SettingDefs.Keys)) {
+    foreach ($d in @($SettingDefs[$id])) { if ($d.ContainsKey('Path')) { $d.Path = @($SettingSections[$id]) + @($d.Path) } }
 }
-'@
-    EnergySaver = @'
-# Настройки модуля GHelper-EnergySaver. Меняются в меню утилиты: G-Helper Energy Saver -> Настройки...
+
+# settings.psd1 written when there is none (the values are the defaults of the scripts)
+$SettingsTemplate = @'
+# Настройки Laptop Helper Toolkit: утилита и все модули. Меняются в меню значка («Настройки...» в
+# каждом разделе меню); при правке вручную - закрыть утилиту, потом запустить снова.
 @{
-    # Питание -> энергосбережение ($false - выключено, $true - включено) -> режим G-Helper
-    # ('Turbo', 'Balanced' или 'Silent') и яркость встроенного экрана, %
-    Modes = @{
-        AC      = @{ $false = 'Turbo',    100; $true = 'Balanced', 75 }
-        Battery = @{ $false = 'Balanced', 75;  $true = 'Silent',   50 }
+    # Утилита: «Настройки утилиты...»
+    Utility = @{
+        Theme = 'светлая'   # тема меню и окон: 'светлая' или 'тёмная'
+    }
+
+    # G-Helper Energy Saver -> Настройки...
+    EnergySaver = @{
+        # Питание -> энергосбережение ($false - выключено, $true - включено) -> режим G-Helper
+        # ('Turbo', 'Balanced' или 'Silent') и яркость встроенного экрана, %
+        Modes = @{
+            AC      = @{ $false = 'Turbo',    100; $true = 'Balanced', 75 }
+            Battery = @{ $false = 'Balanced', 75;  $true = 'Silent',   50 }
+        }
+    }
+
+    # Очистка мусора -> Настройки...
+    Cleanup = @{
+        MinAgeHours      = 1        # файлы моложе стольких часов не трогать (0 - все, что не открыты)
+        UserTemp         = $true    # временные файлы пользователя (%TEMP%)
+        WindowsTemp      = $true    # C:\Windows\Temp
+        DriverInstallers = $true    # C:\AMD, C:\NVIDIA, установщики NVIDIA
+        DeliveryCache    = $true    # кэш оптимизации доставки обновлений
+        IPhoneFirmware   = $true    # скачанные прошивки iPhone/iPad (.ipsw), не резервная копия
+        ShaderCache      = $false   # кэши шейдеров видеокарт
+        RecycleBin       = $false   # Корзина
+    }
+
+    # Отчёты -> Настройки... (общий лог утилиты и событий Windows)
+    Reports = @{
+        FirstDays  = 7       # первый сбор (нет Logs\Reports.state): события за столько дней
+        KeepDays   = 90      # записи старше стольких дней удаляются из лога
+        Crashes    = $true   # перезагрузки без выключения, синие экраны, дампы, нехватка памяти
+        Hardware   = $true   # WHEA, сбросы видеодрайвера, ошибки диска и USB
+        BtWifi     = $true   # ошибки Bluetooth и Wi-Fi, подключения и отключения Wi-Fi
+        Power      = $true   # сеть и батарея, сон и выход из сна, включение и выключение Windows
+        AppCrashes = $true   # падения и зависания программ
+        Updates    = $true   # обновления Windows и драйверов: установленные и с ошибкой
+    }
+
+    # Copilot Blocker -> Настройки...
+    CopilotBlocker = @{
+        IntervalHours = 4       # проверка при входе в Windows и дальше раз во столько часов
+        Provisioned   = $true   # удалять и заготовку, из которой Windows ставит Copilot заново
+        OfficeHub     = $false  # удалять и Microsoft 365 Copilot (Microsoft.MicrosoftOfficeHub)
     }
 }
 '@
-    Cleanup = @'
-# Настройки модуля Clean-Junk (очистка мусора). Меняются в меню утилиты: Очистка мусора -> Настройки...
-@{
-    MinAgeHours      = 1        # файлы моложе стольких часов не трогать (0 - все, что не открыты)
-    UserTemp         = $true    # временные файлы пользователя (%TEMP%)
-    WindowsTemp      = $true    # C:\Windows\Temp
-    DriverInstallers = $true    # C:\AMD, C:\NVIDIA, установщики NVIDIA
-    DeliveryCache    = $true    # кэш оптимизации доставки обновлений
-    IPhoneFirmware   = $true    # скачанные прошивки iPhone/iPad (.ipsw), не резервная копия
-    ShaderCache      = $false   # кэши шейдеров видеокарт
-    RecycleBin       = $false   # Корзина
-}
-'@
-    CopilotBlocker = @'
-# Настройки модуля Copilot-Blocker. Меняются в меню утилиты: Copilot Blocker -> Настройки...
-@{
-    IntervalHours   = 4       # проверка при входе в Windows и дальше раз во столько часов
-    Provisioned     = $true   # удалять и заготовку, из которой Windows ставит Copilot заново
-    OfficeHub       = $false  # удалять и Microsoft 365 Copilot (Microsoft.MicrosoftOfficeHub)
-}
-'@
-    Reports = @'
-# Настройки модуля Reports (отчёты: общий лог утилиты и событий Windows). Меняются в меню утилиты:
-# Отчёты -> Настройки...
-@{
-    FirstDays  = 7       # первый сбор (нет Logs\Reports.state): события за столько дней
-    KeepDays   = 90      # записи старше стольких дней удаляются из лога
-    Crashes    = $true   # перезагрузки без выключения, синие экраны, дампы, нехватка памяти
-    Hardware   = $true   # WHEA, сбросы видеодрайвера, ошибки диска и USB
-    BtWifi     = $true   # ошибки Bluetooth и Wi-Fi, подключения и отключения Wi-Fi
-    Power      = $true   # сеть и батарея, сон и выход из сна, включение и выключение Windows
-    AppCrashes = $true   # падения и зависания программ
-    Updates    = $true   # обновления Windows и драйверов: установленные и с ошибкой
-}
-'@
-}
 # Help of a settings window (its "?" button at the bottom); a row's own help is Help in its definition
 $SettingNotes = @{
     EnergySaver = 'Режим G-Helper и яркость экрана для каждого сочетания питания и энергосбережения. После сохранения скрипт перезапускается и сразу ставит нужные; дальше - при каждой смене питания или энергосбережения.'
@@ -502,7 +507,7 @@ function Save-SettingsTo([string]$Path, $Defs, $Values) {
     $changes = @(); $files = @()
     foreach ($d in $done) {
         Save-ScriptFile $d.Path $d.Text $d.Encoding
-        Write-TrayLog "Настройки ($(Split-Path (Split-Path $d.Path) -Leaf)\$(Split-Path $d.Path -Leaf)): $(@($d.Changes) -join '; ')"
+        Write-TrayLog "Настройки ($(Split-Path $d.Path -Leaf)): $(@($d.Changes) -join '; ')"
         $changes += $d.Changes
         $files += $d.Path
     }
@@ -537,19 +542,23 @@ $ModuleInfo = [ordered]@{
 # module (a missing file or settings.psd1 is said in its row); script files that do not belong where
 # they lie
 function Get-AboutInfo {
-    $lines = @("Папка: $Dir", "Лог: $LogFile")
+    $lines = @("Папка: $Dir", "Настройки: $TraySettingsFile$(if (-not [IO.File]::Exists($TraySettingsFile)) { ' (нет файла)' })", "Лог: $LogFile")
     $rows = @()
     foreach ($id in $Modules.Keys) {
         $p = Get-ModuleFile $id
         $info = $ModuleInfo[$id]
         $text = $info.Name
         if (-not [IO.File]::Exists($p)) { $text += " — нет файла $($Modules[$id])\$($Modules[$id]).ps1" }
-        elseif (-not [IO.File]::Exists((Get-ModuleSettingsFile $id))) { $text += ' — нет settings.psd1' }
         $rows += @{ Text = $text; HelpTitle = $info.Name; Help = $info.Help }
     }
     $other = @(Get-StrayFiles)
     $tail = ''
     if ($other.Count) { $tail = (@('Лишние файлы скриптов (утилита их не использует, можно удалить):') + @($other | ForEach-Object { "• $_" })) -join "`r`n" }
+    $oldSettings = @(Get-OldSettingsFiles)
+    if ($oldSettings.Count) {
+        $t = (@('Старые файлы настроек (все настройки теперь в settings.psd1 в папке утилиты; эти можно удалить):') + @($oldSettings | ForEach-Object { "• $_" })) -join "`r`n"
+        $tail = if ($tail) { "$tail`r`n`r`n$t" } else { $t }
+    }
     @{ Heading = "$AppName, версия $Version"; Text = ($lines -join "`r`n"); Rows = $rows; Tail = $tail }
 }
 
@@ -603,10 +612,13 @@ function Get-ShortName([string]$Path) {
     $name
 }
 
-# Command line of a task action: conhost.exe runs a hidden powershell.exe with the script
-function New-TaskArgument([string]$Path, [string]$ShortPath, [string]$Extra) {
+# Command line of a task action: conhost.exe runs a hidden powershell.exe with the script. -Headless:
+# conhost --headless, with no console window at all (2026-12-17: a periodic check, started over a
+# game, flashed a black window for half a second before -WindowStyle Hidden hid it)
+function New-TaskArgument([string]$Path, [string]$ShortPath, [string]$Extra, [switch]$Headless) {
     $file = if ($ShortPath -and $ShortPath -notmatch '\s') { $ShortPath } else { "`"$Path`"" }
     $arg = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $file"
+    if ($Headless) { $arg = "--headless $arg" }
     if ($Extra) { $arg += " $Extra" }
     $arg
 }
@@ -629,7 +641,7 @@ function Register-TaskFor($S, [switch]$Disabled) {
 }
 
 function Register-ScriptTask([string]$Name, [string]$Path, [string]$Extra, [string]$RunLevel, [switch]$AtLogon, [int]$DelaySeconds, [int]$EveryHours) {
-    $action = New-ScheduledTaskAction -Execute "$env:windir\System32\conhost.exe" -Argument (New-TaskArgument $Path (Get-ShortPath $Path) $Extra)
+    $action = New-ScheduledTaskAction -Execute "$env:windir\System32\conhost.exe" -Argument (New-TaskArgument $Path (Get-ShortPath $Path) $Extra -Headless:($EveryHours -gt 0))
     $me = Get-CurrentUser
     $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel $RunLevel
     $common = @{ AllowStartIfOnBatteries = $true; DontStopIfGoingOnBatteries = $true; MultipleInstances = 'IgnoreNew'; Priority = 5 }
@@ -938,24 +950,23 @@ function Write-NewTextFile([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, ($Text -replace "`r?`n", "`r`n") + "`r`n", (New-Object Text.UTF8Encoding $true))
 }
 
-# settings.psd1 of a module (or of the utility): made from the template if missing. Returns a note
-# for the install output or ''
-function Initialize-SettingsFile([string]$Id, [string]$Path) {
+# settings.psd1 of this folder: made from the template if missing. Returns a note for the install
+# output or ''
+function Initialize-SettingsFile([string]$Path) {
     if ([IO.File]::Exists($Path)) { return '' }
-    Write-NewTextFile $Path $SettingsTemplates[$Id]
+    Write-NewTextFile $Path $SettingsTemplate
     'settings.psd1 создан'
 }
 
-# Every module: its settings.psd1. Returns lines for the output
+# Every module: its script unblocked. Returns lines for the output
 function Install-Modules {
     $out = @()
     foreach ($id in $Modules.Keys) {
         $target = Get-ModuleFile $id
         if (-not [IO.File]::Exists($target)) { $out += "  $($Modules[$id])\$($Modules[$id]).ps1: НЕТ ФАЙЛА - распакуйте архив в $Dir целиком"; continue }
         Unblock-File -LiteralPath $target
-        $note = Initialize-SettingsFile $id (Get-ModuleSettingsFile $id)
         $v = Get-FileVersion $target
-        $out += "  $($Modules[$id])\$($Modules[$id]).ps1$(if ($v) { " $v" })$(if ($note) { ": $note" })"
+        $out += "  $($Modules[$id])\$($Modules[$id]).ps1$(if ($v) { " $v" })"
     }
     $out
 }
@@ -992,10 +1003,11 @@ function Install-Tray {
     $running = @($Scripts | Where-Object { $states[$_.Id] -eq 'running' })
     foreach ($s in $running) { Stop-Script $s; Wait-TaskNotRunning $s.Task 5 }
 
-    Write-Host '  модули (папка, settings.psd1):'
+    Write-Host '  модули:'
     Install-Modules | ForEach-Object { Write-Host $_ }
-    $theme = Initialize-SettingsFile 'Tray' $TraySettingsFile
-    if ($theme) { Write-Host "  утилита: $theme" }
+    Write-Host "  settings.psd1: $(if (Initialize-SettingsFile $TraySettingsFile) { 'создан со значениями по умолчанию' } else { 'на месте' })"
+    $old = @(Get-OldSettingsFiles)
+    if ($old.Count) { Write-Host "  старые файлы настроек (утилита их больше не читает, можно удалить): $($old -join ', ')" -ForegroundColor Yellow }
     [void](New-Item -ItemType Directory -Force -Path $LogDir)
     Update-ScriptTasks $running
     $stray = @(Get-StrayFiles)
@@ -1019,36 +1031,37 @@ function Install-Tray {
     }
 }
 
-# settings.psd1 that is missing is made from its template with the default values, for the utility and
-# every module that has its script. The first time (a new install) quietly; one that existed before
-# (listed in Logs\Settings.state) and is gone now was removed: made again, and that goes into the log,
-# one line for all of them. A settings.psd1 that lacks a setting a newer version added gets it with its
-# default (Add-MissingSettings). -Defer: the log lines are kept in $script:StartNotes (at start they are
+# settings.psd1 that is missing is made from the template with the default values. The first time (a
+# new install) quietly; if it existed before (listed in Logs\Settings.state) and is gone now, it was
+# removed: made again, and that goes into the log. A file of the old kind (before 2026-12-17: the
+# theme alone, the modules had their own files) is kept as settings.psd1.old and a new one is made.
+# A settings.psd1 that lacks a section or a setting a newer version added gets it with its default
+# (Add-MissingSettings). -Defer: the log lines are kept in $script:StartNotes (at start they are
 # written after "Запущена"). Returns the files made
 $StartNotes = New-Object System.Collections.Generic.List[string]
 function Repair-SettingsFiles([switch]$Defer) {
     $made = @()
-    $removed = @()
     $notes = @()
     $seen = @()
     try { if ([IO.File]::Exists($SettingsState)) { $seen = @([IO.File]::ReadAllLines($SettingsState) | Where-Object { $_ }) } } catch { }
-    $want = @(@{ Id = 'Tray'; Path = $TraySettingsFile; Ok = $true }) + @($Modules.Keys | ForEach-Object {
-        @{ Id = $_; Path = (Get-ModuleSettingsFile $_); Ok = [IO.File]::Exists((Get-ModuleFile $_)) } })
-    foreach ($w in $want) {
-        if (-not $w.Ok) { continue }
-        if ([IO.File]::Exists($w.Path)) {
-            try { $added = @(Add-MissingSettings $w.Path $SettingsTemplates[$w.Id]) } catch { $added = @() }
-            if ($added.Count) { $notes += "Настройки ($(Get-SettingsName $w.Id)): добавлены новые со значениями по умолчанию: $($added -join ', ')" }
-            continue
-        }
+    $path = $TraySettingsFile
+    if ([IO.File]::Exists($path) -and (Test-OldSettingsFile $path)) {
         try {
-            Write-NewTextFile $w.Path $SettingsTemplates[$w.Id]
-            $made += $w.Path
-            if ($seen -contains $w.Path) { $removed += Get-SettingsName $w.Id }
-        } catch { $notes += "ОШИБКА: не удалось создать $($w.Path): $_" }
+            Move-Item -LiteralPath $path -Destination "$path.old" -Force
+            $notes += 'settings.psd1 старого вида (только тема) сохранён как settings.psd1.old; создан общий файл всех настроек со значениями по умолчанию'
+        } catch { $notes += "ОШИБКА: settings.psd1 старого вида не удалось переименовать: $_" }
     }
-    # 2026-12-13: one line for all (10.12 there were four lines of the same)
-    if ($removed.Count) { $notes = @("Файлы настроек были удалены, созданы заново со значениями по умолчанию: $($removed -join ', ')") + $notes }
+    if ([IO.File]::Exists($path)) {
+        try { $added = @(Add-MissingSettings $path $SettingsTemplate) } catch { $added = @() }
+        if ($added.Count) { $notes += "Настройки (settings.psd1): добавлены новые со значениями по умолчанию: $($added -join ', ')" }
+    } else {
+        try {
+            Write-NewTextFile $path $SettingsTemplate
+            $made += $path
+            if ($seen -contains $path -and -not $notes.Count) { $notes += 'Файл настроек settings.psd1 был удалён, создан заново со значениями по умолчанию' }
+        } catch { $notes += "ОШИБКА: не удалось создать ${path}: $_" }
+    }
+    $want = @(@{ Path = $path })
     foreach ($n in $notes) { if ($Defer) { $script:StartNotes.Add($n) } else { Write-TrayLog $n } }
     $now = @($want | Where-Object { [IO.File]::Exists($_.Path) } | ForEach-Object { $_.Path })
     $all = @(@($seen) + $now | Sort-Object -Unique)
@@ -1061,12 +1074,59 @@ function Repair-SettingsFiles([switch]$Defer) {
     $made
 }
 
-# "Reports\settings.psd1" for a module, "settings.psd1 утилиты" for the main folder
-function Get-SettingsName([string]$Id) { if ($Id -eq 'Tray') { 'settings.psd1 утилиты' } else { "$($Modules[$Id])\settings.psd1" } }
+# settings.psd1 of the kind before 2026-12-17: its top table has none of the sections (the theme alone)
+function Test-OldSettingsFile([string]$Path) {
+    try {
+        $table = Get-ValueExpression @((Get-ScriptAst (Read-ScriptFile $Path).Text).Ast.EndBlock.Statements)[0]
+        if ($table -isnot [System.Management.Automation.Language.HashtableAst]) { return $false }
+        $keys = @($table.KeyValuePairs | ForEach-Object { Get-KeyText $_.Item1 })
+        return -not @($keys | Where-Object { $_ -in $SettingSections.Values }).Count
+    } catch { $false }
+}
 
-# The settings of the top table of $Template that the file at $Path lacks are added to it with their
-# line of the template (value and comment), before the closing brace. Returns the names added. Nothing
-# is written if the file does not parse or would not parse after it (the previous file stays as .bak)
+# settings.psd1 left in module folders by versions before 2026-12-17 (no longer read)
+function Get-OldSettingsFiles {
+    @($Modules.Keys | ForEach-Object { Join-Path (Get-ModuleDir $_) 'settings.psd1' } | Where-Object { [IO.File]::Exists($_) } |
+        ForEach-Object { $_.Substring($Dir.Length).TrimStart('\') })
+}
+
+# What a table of the file lacks of the same table of the template: an insertion before its closing
+# brace of the template's lines of the missing entries (each whole: indent, value, comment; a section
+# with all its lines). One level down too: the sections present get their missing settings. Returns
+# @{ Edits = @(@{ At; Text }); Names }
+function Get-MissingEntries([string]$Text, $Table, $Tpl, [string[]]$TplLines, [string]$Prefix, [string]$Nl, [int]$Depth) {
+    $edits = @(); $names = @()
+    $have = @{}
+    foreach ($p in $Table.KeyValuePairs) { $have[(Get-KeyText $p.Item1)] = $p }
+    $add = @()
+    foreach ($p in $Tpl.KeyValuePairs) {
+        $k = Get-KeyText $p.Item1
+        if ($have.ContainsKey($k)) {
+            if ($Depth -lt 1) {
+                $sub = Get-ValueExpression $have[$k].Item2
+                $tsub = Get-ValueExpression $p.Item2
+                if ($sub -is [System.Management.Automation.Language.HashtableAst] -and $tsub -is [System.Management.Automation.Language.HashtableAst]) {
+                    $r = Get-MissingEntries $Text $sub $tsub $TplLines "$Prefix$k." $Nl ($Depth + 1)
+                    $edits += $r.Edits; $names += $r.Names
+                }
+            }
+            continue
+        }
+        $names += "$Prefix$k"
+        $add += $TplLines[($p.Item1.Extent.StartLineNumber - 1)..($p.Item2.Extent.EndLineNumber - 1)]
+    }
+    if ($add.Count) {
+        $end = $Table.Extent.EndOffset - 1                            # the closing brace
+        $lineStart = $Text.LastIndexOf("`n", [Math]::Max(0, $end - 1)) + 1
+        if ($Text.Substring($lineStart, $end - $lineStart).Trim()) { $lineStart = $end; $add = @('') + $add }   # "}" not on its own line
+        $edits += @{ At = $lineStart; Text = (($add -join $Nl) + $Nl) }
+    }
+    @{ Edits = $edits; Names = $names }
+}
+
+# The sections and settings of $Template that the file at $Path lacks are added to it with their lines
+# of the template. Returns the names added ("Reports.Updates", or a section's name). Nothing is written
+# if the file does not parse or would not parse after it (the previous file stays as .bak)
 function Add-MissingSettings([string]$Path, [string]$Template) {
     $file = Read-ScriptFile $Path
     $parsed = Get-ScriptAst $file.Text
@@ -1074,24 +1134,14 @@ function Add-MissingSettings([string]$Path, [string]$Template) {
     $table = Get-ValueExpression @($parsed.Ast.EndBlock.Statements)[0]
     $tpl = Get-ValueExpression @((Get-ScriptAst $Template).Ast.EndBlock.Statements)[0]
     if ($table -isnot [System.Management.Automation.Language.HashtableAst] -or $tpl -isnot [System.Management.Automation.Language.HashtableAst]) { return }
-    $have = @($table.KeyValuePairs | ForEach-Object { Get-KeyText $_.Item1 })
-    $tplLines = $Template -split "`r?`n"
-    $add = @(); $names = @()
-    foreach ($p in $tpl.KeyValuePairs) {
-        $k = Get-KeyText $p.Item1
-        if ($have -contains $k) { continue }
-        $names += $k
-        $add += $tplLines[$p.Item1.Extent.StartLineNumber - 1]   # the whole line: indent, value, comment
-    }
-    if (-not $names.Count) { return }
     $nl = if ($file.Text -match "`r`n") { "`r`n" } else { "`n" }
-    $end = $table.Extent.EndOffset - 1                            # the closing brace
-    $lineStart = $file.Text.LastIndexOf("`n", [Math]::Max(0, $end - 1)) + 1
-    if ($file.Text.Substring($lineStart, $end - $lineStart).Trim()) { $lineStart = $end; $add = @('') + $add }   # "}" not on its own line
-    $new = $file.Text.Substring(0, $lineStart) + (($add -join $nl) + $nl) + $file.Text.Substring($lineStart)
+    $r = Get-MissingEntries $file.Text $table $tpl ($Template -split "`r?`n") '' $nl 0
+    if (-not @($r.Names).Count) { return }
+    $new = $file.Text
+    foreach ($e in @($r.Edits | Sort-Object { $_.At } -Descending)) { $new = $new.Substring(0, $e.At) + $e.Text + $new.Substring($e.At) }
     if ((Get-ScriptAst $new).Errors.Count) { return }
     Save-ScriptFile $Path $new $file.Encoding
-    $names
+    $r.Names
 }
 
 # The theme chosen in settings.psd1 of the main folder ('светлая' if there is none or it is unreadable)
@@ -2160,7 +2210,19 @@ function Invoke-ScriptAction($S, [string]$Action) {
 function Update-OutdatedScripts {
     $tail = $null
     foreach ($s in $Scripts) {
-        if ($s.Periodic) { continue }
+        if ($s.Periodic) {
+            # a task registered before 2026-12-17 runs with a console window that flashes: registered
+            # again with conhost --headless (on/off kept)
+            try {
+                $task = Get-ScheduledTask -TaskName $s.Task -ErrorAction Stop
+                $arg = "$(@($task.Actions)[0].Arguments)"
+                if ($arg -and $arg -notmatch '^--headless ') {
+                    Register-TaskFor $s -Disabled:("$($task.State)" -eq 'Disabled')
+                    Write-TrayLog "$($s.Name): задача перерегистрирована без окна консоли"
+                }
+            } catch { }
+            continue
+        }
         $procs = @(Get-ScriptProcesses $s)
         if (-not $procs.Count) { continue }
         $path = Get-ScriptPath $s
