@@ -1,4 +1,4 @@
-﻿# Reports.ps1 - version 2026-12-17.1
+﻿# Reports.ps1 - version 2026-12-19.1
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
@@ -44,7 +44,7 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-17.1'
+$Version = '2026-12-19.1'
 # The one log: Logs in the main folder of the utility (above this module's folder); %LOCALAPPDATA%
 # where that can not be made (so too when dot-sourced without a file)
 $LogDir = $env:LOCALAPPDATA
@@ -453,6 +453,22 @@ function Get-ChargePercent($E) {
 }
 
 # @{ Tag; Text } for an event that goes into the log, $null for the others. $S: the settings
+# The device of a USBHUB3 196 by its VID/PID in the message: its name in Windows (not the "USB
+# Composite Device" wrapper), e.g. "USB-устройство MediaTek Bluetooth Adapter (13D3:3563)"; unknown -
+# "USB-устройство 13D3:3563"; no VID in the message - "USB-устройство" (18.12.2026: it was the
+# built-in Bluetooth, while the line said "usually a mouse receiver")
+function Get-UsbDeviceName([string]$Message) {
+    if ($Message -notmatch 'VID:\s*0x([0-9A-Fa-f]{4})\s+PID:\s*0x([0-9A-Fa-f]{4})') { return 'USB-устройство' }
+    $vid = $Matches[1].ToUpper(); $pid4 = $Matches[2].ToUpper()
+    $name = $null
+    try {
+        $all = @(Get-CimInstance Win32_PnPEntity -Filter "DeviceID LIKE 'USB\\VID_$vid&PID_$pid4%'" -ErrorAction Stop)
+        $best = @($all | Where-Object { $_.Name -and "$($_.PNPClass)" -ne 'USB' }) + @($all | Where-Object { $_.Name })
+        if ($best.Count) { $name = "$($best[0].Name)" }
+    } catch { }
+    if ($name) { "USB-устройство $name ($vid`:$pid4)" } else { "USB-устройство $vid`:$pid4" }
+}
+
 function Get-EventEntry($E, $S) {
     $p = "$($E.ProviderName)" -replace '^Microsoft-Windows-', ''
     $id = [int]$E.Id
@@ -484,7 +500,7 @@ function Get-EventEntry($E, $S) {
         if ($p -eq 'USBXHCI' -and $bad) { return @{ Tag = 'USB'; Text = "USBXHCI $id`: $(& $first)" } }
         if ($p -eq 'USB-USBHUB3' -and $id -eq 196) {
             # Windows writes it again and again while the device stays: once a day is enough
-            return @{ Tag = 'USB'; Text = 'USB-устройство мешает глубокому сну и тратит батарею во сне (USBHUB3 196); обычно это приёмник мыши или другое подключённое устройство'; Once = $true; Key = "usb196:$($E.TimeCreated.ToString('yyyy-MM-dd', $Invariant))" }
+            return @{ Tag = 'USB'; Text = "$(Get-UsbDeviceName "$($E.Message)") мешает глубокому сну и тратит батарею во сне (USBHUB3 196)"; Once = $true; Key = "usb196:$($E.TimeCreated.ToString('yyyy-MM-dd', $Invariant))" }
         }
     }
     if ($S.BtWifi) {

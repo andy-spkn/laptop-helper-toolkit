@@ -1,8 +1,10 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-17.1
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-19.1
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
 #     start/restart, install (also turned off) or remove the task, its settings;
+#   - "Bluetooth Sleep": turns Bluetooth off when the screen goes off on battery (Modern Standby) and
+#     on again when it comes back: the built-in MT7921 keeps the laptop from sleeping deeply;
 #   - "Copilot Blocker": its task runs one check at logon and then every N hours (no process in the
 #     background); it removes the Copilot app that Windows 11 Home installs again by itself (a
 #     notification when it did); "Проверить сейчас", the time of the last check, on/off, its settings
@@ -29,7 +31,8 @@
 #   Laptop-Helper-Toolkit.ps1, settings.psd1 (all settings: a section for the utility and one for every
 #     module, 2026-12-17), Logs\Laptop-Helper-Toolkit.log (the one log), Logs\Reports.state (up to when
 #     the events of Windows are in it)
-#   <module>\<module>.ps1 for every module: GHelper-EnergySaver, Clean-Junk, Reports, Copilot-Blocker.
+#   <module>\<module>.ps1 for every module: GHelper-EnergySaver, Bluetooth-Sleep, Clean-Junk,
+#   Reports, Copilot-Blocker.
 #   Settings are changed in settings.psd1: only the value is replaced (found by the PowerShell parser:
 #   comments and the rest stay), the result must parse and hold exactly the new values, the previous
 #   file stays as .bak; a running script is restarted to take them. A script reads its section of
@@ -45,7 +48,7 @@
 param([switch]$Install, [switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-17.1'
+$Version = '2026-12-19.1'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -57,6 +60,7 @@ $TrayTask = 'Laptop Helper Toolkit'
 # are a section of settings.psd1 in this folder
 $Modules = [ordered]@{
     EnergySaver = 'GHelper-EnergySaver'
+    BluetoothSleep = 'Bluetooth-Sleep'
     Cleanup     = 'Clean-Junk'
     Reports     = 'Reports'
     CopilotBlocker = 'Copilot-Blocker'
@@ -77,6 +81,8 @@ $LogTag = 'Утилита'
 $Scripts = @(
     @{ Id = 'EnergySaver'; Name = 'G-Helper Energy Saver'; Short = 'G-Helper Energy Saver'; Task = 'GHelper EnergySaver'
        File = 'GHelper-EnergySaver.ps1'; LogTag = 'Energy Saver'; RunLevel = 'Highest' }
+    @{ Id = 'BluetoothSleep'; Name = 'Bluetooth Sleep'; Short = 'Bluetooth Sleep'; Task = 'Bluetooth Sleep'
+       File = 'Bluetooth-Sleep.ps1'; LogTag = 'Bluetooth Sleep'; RunLevel = 'Highest' }
     # Periodic: runs one check and exits; its task repeats every Hours (the setting HoursPath) from logon
     @{ Id = 'CopilotBlocker'; Name = 'Copilot Blocker'; Short = 'Copilot Blocker'; Task = 'Copilot Blocker'
        File = 'Copilot-Blocker.ps1'; LogTag = 'Copilot Blocker'; RunLevel = 'Highest'; Periodic = $true; HoursPath = 'IntervalHours'; DefaultHours = 4 }
@@ -125,6 +131,10 @@ $SettingDefs = @{
         @{ Label = 'Падения программ'; Path = 'AppCrashes'; Type = 'bool'; Help = 'Программы, которые упали или зависли и были закрыты Windows.' }
         @{ Label = 'Обновления'; Path = 'Updates'; Type = 'bool'; Help = 'Установленные обновления Windows и драйверов и ошибки их установки. Приложения из Store и базы Microsoft Defender не записываются.' }
     )
+    BluetoothSleep = @(
+        @{ Label = 'Только на батарее'; Path = 'OnlyOnBattery'; Type = 'bool'
+           Help = 'На зарядке Bluetooth не трогается. Если выключить, Bluetooth будет выключаться при каждом погасании экрана.' }
+    )
     CopilotBlocker = @(
         @{ Label = 'Проверять раз в, ч'; Path = 'IntervalHours'; Type = 'int'; Min = 1; Max = 168
            Help = 'Первая проверка - при входе в Windows, дальше через каждые столько часов, пока компьютер включён. После выключения отсчёт начинается заново.' }
@@ -141,7 +151,7 @@ $SettingDefs = @{
 
 # All settings in one file, settings.psd1 of this folder (2026-12-17; before, every module had its own
 # in its folder): a section per module. The keys of a definition's Path are inside its section
-$SettingSections = @{ Tray = 'Utility'; EnergySaver = 'EnergySaver'; Cleanup = 'Cleanup'; Reports = 'Reports'; CopilotBlocker = 'CopilotBlocker' }
+$SettingSections = @{ Tray = 'Utility'; EnergySaver = 'EnergySaver'; BluetoothSleep = 'BluetoothSleep'; Cleanup = 'Cleanup'; Reports = 'Reports'; CopilotBlocker = 'CopilotBlocker' }
 foreach ($id in @($SettingDefs.Keys)) {
     foreach ($d in @($SettingDefs[$id])) { if ($d.ContainsKey('Path')) { $d.Path = @($SettingSections[$id]) + @($d.Path) } }
 }
@@ -164,6 +174,11 @@ $SettingsTemplate = @'
             AC      = @{ $false = 'Turbo',    100; $true = 'Balanced', 75 }
             Battery = @{ $false = 'Balanced', 75;  $true = 'Silent',   50 }
         }
+    }
+
+    # Bluetooth Sleep -> Настройки...
+    BluetoothSleep = @{
+        OnlyOnBattery = $true   # выключать Bluetooth на время сна только на батарее
     }
 
     # Очистка мусора -> Настройки...
@@ -201,6 +216,7 @@ $SettingsTemplate = @'
 # Help of a settings window (its "?" button at the bottom); a row's own help is Help in its definition
 $SettingNotes = @{
     EnergySaver = 'Режим G-Helper и яркость экрана для каждого сочетания питания и энергосбережения. После сохранения скрипт перезапускается и сразу ставит нужные; дальше - при каждой смене питания или энергосбережения.'
+    BluetoothSleep = 'Когда гаснет экран (ноутбук уходит в сон), Bluetooth выключается, а когда экран включается - включается обратно. Только если он был включён: выключенный вами не трогается. Пока экран погашен, Bluetooth-наушники и мышь не работают.'
     Cleanup = 'Загрузки, пакеты драйверов и резервная копия iPhone не удаляются никогда. Файлы, открытые в программах, пропускаются.'
     Reports = 'События Windows добавляются в лог при его открытии и раз в час. Изменения действуют со следующего сбора; то, что уже в логе, остаётся.'
     CopilotBlocker = 'Windows 11 Home сама ставит Copilot заново после удаления. Модуль проверяет это при входе в Windows и раз в несколько часов (в фоне ничего не работает) и удаляет его; каждое удаление - запись в логе и уведомление.'
@@ -533,6 +549,7 @@ function Get-FileVersion([string]$Path) {
 # What every module does, for its "?" in "Об утилите"
 $ModuleInfo = [ordered]@{
     EnergySaver = @{ Name = 'G-Helper Energy Saver'; Help = 'Когда включается энергосбережение Windows или меняется питание (зарядка или батарея), переключает режим G-Helper и яркость экрана на ступень ниже или выше. Работает в фоне своей задачей Планировщика, включается и настраивается из меню.' }
+    BluetoothSleep = @{ Name = 'Bluetooth Sleep'; Help = 'Встроенный Bluetooth не даёт ноутбуку глубоко уснуть и тратит батарею во сне, пока к нему подключены телефон или наушники. Модуль выключает Bluetooth, когда гаснет экран, и включает обратно, когда экран включается. По умолчанию только на батарее.' }
     Cleanup     = @{ Name = 'Очистка мусора'; Help = 'Удаляет временные файлы Windows, распакованные установщики драйверов AMD и NVIDIA, кэш оптимизации доставки и другое — что именно, выбирается в настройках. Запускается из меню; там же можно посчитать, сколько места освободится.' }
     Reports     = @{ Name = 'Отчёты'; Help = 'Собирает в общий лог утилиты важные события Windows: сбои и синие экраны, ошибки железа, диска, USB, Bluetooth и Wi-Fi, сон, гибернацию и питание, обновления Windows и драйверов, падения программ. Добавляет их раз в час и при открытии лога.' }
     CopilotBlocker = @{ Name = 'Copilot Blocker'; Help = 'Удаляет приложение Copilot, которое Windows ставит заново сама. Проверяет при входе в Windows и затем каждые несколько часов (период — в настройках); если что-то удалило, показывает уведомление.' }
@@ -2438,6 +2455,7 @@ function Add-Separator($Items) { [void]$Items.Add([System.Windows.Forms.ToolStri
 # Icons / MDL2 (hashtables: arrays of arrays would be flattened by @())
 $IconRules = @(
     @{ P = '^G-Helper Energy Saver'; G = -1 }         # drawn: a lightning bolt in a circular arrow (New-EnergyBitmap)
+    @{ P = '^Bluetooth Sleep'; G = 0xE702 }           # Bluetooth
     @{ P = '^Copilot Blocker'; G = 0xEA18 }           # Shield
     @{ P = '^Отчёты'; G = 0xE9F9 }                    # ReportDocument
     @{ P = '^Очистка мусора'; G = 0xEA99 }            # Broom
