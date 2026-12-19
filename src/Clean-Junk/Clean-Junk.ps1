@@ -1,4 +1,4 @@
-﻿# Clean-Junk.ps1 - version 2026-12-19.2
+﻿# Clean-Junk.ps1 - version 2026-12-19.7
 # Removes Windows junk from drive C: (ASUS TUF A17), what is safe to remove without asking each time:
 #   - temporary files of the user (%TEMP%) and of Windows (C:\Windows\Temp);
 #   - unpacked driver installers: C:\AMD, C:\NVIDIA, C:\ProgramData\NVIDIA Corporation\Downloader;
@@ -28,7 +28,7 @@
 param([switch]$Preview, [switch]$Components)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-19.2'
+$Version = '2026-12-19.7'
 
 # Defaults; section Cleanup of settings.psd1 in the main folder overrides them
 $DefaultSettings = @{

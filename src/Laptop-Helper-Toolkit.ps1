@@ -1,4 +1,4 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-19.2
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-19.7
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
@@ -43,12 +43,16 @@
 #               registers "Laptop Helper Toolkit" (at logon, highest privileges, through conhost so that no
 #               window shows) and starts it. Run it again after every update.
 #   -Uninstall  stops the utility and removes its task (Energy Saver's task stays: the menu removes it).
+#   -Launch     what "Install and Run.cmd" in this folder runs (a double click, 2026-12-19): not
+#               installed, moved or updated (no "Установлена версия <this>" in the log) -> asks for
+#               admin rights (UAC) and runs -Install -Pause in a window of its own; otherwise starts
+#               the utility. -Pause: the window waits for Enter at the end.
 # Started by hand without these, it starts its task and exits. Windows PowerShell 5.1.
 
-param([switch]$Install, [switch]$Uninstall)
+param([switch]$Install, [switch]$Uninstall, [switch]$Launch, [switch]$Pause)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-19.2'
+$Version = '2026-12-19.7'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -869,14 +873,59 @@ function Read-LogTail([string]$Path, [int]$Count) {
 
 # ---------- the one log (Отчёты) ----------
 
-# Adds the new events of Windows to the log: Reports.ps1 runs in this process (it has the admin rights
-# the event logs need, and nothing else writes the log meanwhile). Returns its result
-# (@{ Added; Since; LogFile }); throws if it is missing or fails
-function Update-ReportLog {
+# Reports.ps1 runs as a process of its own (2026-12-19.7), hidden, with the admin rights of the
+# utility: reading the event logs takes seconds (the first time 5-15 s), and in this process it froze
+# the menu and every window for that time; a click handled meanwhile even ran inside Reports.ps1 and
+# broke the menu (19.5). The utility only starts it and looks every 0.5 s whether it has finished
+# (Watch-ReportUpdate). $global: - the timers and clicks use them
+$global:ReportProc = $null       # the running Reports.ps1, $null when none
+$global:ReportError = $null      # what went wrong in the last run, $null if fine
+$global:ReportWindows = New-Object System.Collections.Generic.List[object]   # open log windows: @{ Box; Note }
+
+# Starts Reports.ps1 unless it runs already. $true if started or running
+function Start-ReportUpdate {
+    if ($global:ReportProc -and -not $global:ReportProc.HasExited) { return $true }
     $path = Get-ModuleFile 'Reports'
-    if (-not [IO.File]::Exists($path)) { throw "Нет файла ${path}: он добавляет события Windows в лог." }
-    $r = & $path
-    @($r | Where-Object { $_ -and $_.PSObject.Properties['Added'] })[0]
+    if (-not [IO.File]::Exists($path)) { $global:ReportError = "Нет файла ${path}: он добавляет события Windows в лог."; Complete-ReportUpdate; return $false }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe"
+    # -Command, not -File: the error text then comes in UTF-8 (by default in the OEM code page: Cyrillic broken)
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command `"[Console]::OutputEncoding = [Text.Encoding]::UTF8; & '$($path -replace "'", "''")'`""
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardError = $true   # the text of an error; small, read after the end
+    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $global:ReportProc = [System.Diagnostics.Process]::Start($psi)
+    $true
+}
+
+function Test-ReportRunning { [bool]($global:ReportProc -and -not $global:ReportProc.HasExited) }
+
+# Called by the timer: when Reports.ps1 has ended, its error (if any) goes into the log and what waits
+# for it runs
+function Watch-ReportUpdate {
+    $p = $global:ReportProc
+    if (-not $p -or -not $p.HasExited) { return }
+    $global:ReportProc = $null
+    $err = $null
+    try { $err = $p.StandardError.ReadToEnd().Trim() } catch { }
+    if ($p.ExitCode -ne 0 -or $err) {
+        $err = "$err" -replace "\x1b\[[0-9;]*m", ''   # colour codes of the console
+        $text = (@("$err" -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s*(\+|At |CategoryInfo|FullyQualifiedErrorId)' }) -join ' ').Trim()
+        if (-not $text) { $text = "Reports.ps1 завершился с кодом $($p.ExitCode)" }
+        $global:ReportError = $text
+        Write-TrayLog "ОШИБКА сбора событий Windows: $text"
+    } else { $global:ReportError = $null }
+    $p.Dispose()
+    Complete-ReportUpdate
+}
+
+# The open log windows show the log again with the new lines (closed ones are dropped)
+function Complete-ReportUpdate {
+    foreach ($w in $global:ReportWindows.ToArray()) {
+        if ($w.Box.IsDisposed) { [void]$global:ReportWindows.Remove($w); continue }
+        Invoke-Quietly { Set-ReportBox $w.Box; Set-ReportNote $w.Note }
+    }
 }
 
 # Empties the log. Reports.state gets the time of the clearing: the events before it are not added
@@ -1216,14 +1265,49 @@ function Test-ParentAlive($Info) {
 
 # ---------- start (the tests load the file up to this line) ----------
 
-if ($Install -or $Uninstall) {
+# What -Launch does: $null - just start the utility; otherwise why it has to be installed first
+function Get-InstallReason {
+    $task = Get-ScheduledTask -TaskName $TrayTask -TaskPath '\' -ErrorAction SilentlyContinue
+    if (-not $task) { return 'утилита ещё не установлена' }
+    $arg = "$(@($task.Actions)[0].Arguments)"
+    $short = Get-ShortPath $TrayPath
+    if ($arg.IndexOf($TrayPath, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and -not ($short -and $arg.IndexOf($short, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+        return 'задача утилиты указывает на другую папку'
+    }
+    $installed = $null
+    foreach ($l in @(Read-LogTail $LogFile 5000)) { if ("$l" -match '\[Утилита\] Установлена версия (\S+)') { $installed = $Matches[1] } }
+    if ($installed -ne $Version) { return "файлы обновлены до версии $Version" }
+    $null
+}
+
+if ($Launch) {
     try {
-        if ($Install) { Install-Tray } else { Uninstall-Tray }
-        exit 0
+        $why = Get-InstallReason
+        if (-not $why) { Start-ScheduledTask -TaskName $TrayTask; exit 0 }
+        Write-Host "${AppName}: $why. Нужна установка с правами администратора - подтвердите запрос Windows."
+        try {
+            Start-Process powershell.exe -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$TrayPath`"", '-Install', '-Pause')
+            exit 0
+        } catch {
+            Write-Host 'Установка отменена: права администратора не получены.' -ForegroundColor Yellow
+            exit 1
+        }
     } catch {
         Write-Host "Ошибка: $_" -ForegroundColor Red
         exit 1
     }
+}
+
+if ($Install -or $Uninstall) {
+    $code = 0
+    try {
+        if ($Install) { Install-Tray } else { Uninstall-Tray }
+    } catch {
+        Write-Host "Ошибка: $_" -ForegroundColor Red
+        $code = 1
+    }
+    if ($Pause) { [void](Read-Host 'Нажмите Enter, чтобы закрыть окно') }
+    exit $code
 }
 
 # The tray runs from its task (hidden, with admin rights, ends with its conhost): started by hand, it
@@ -1235,7 +1319,7 @@ if (-not $Parent -or $Parent.Name -ne 'conhost') {
         catch { Write-Host "Не удалось запустить задачу «$TrayTask»: $_"; exit 1 }
     }
     if (-not (Test-Elevated)) {
-        Write-Host 'Утилита не установлена. Установка - в Терминале от имени администратора:'
+        Write-Host "Утилита не установлена. Запустите «Install and Run.cmd» в папке $Dir или в Терминале от имени администратора:"
         Write-Host "powershell -NoProfile -ExecutionPolicy Bypass -File `"$TrayPath`" -Install"
         exit 1
     }
@@ -1811,7 +1895,7 @@ function Get-AboutButtons {
 
 # $Extra: more buttons left of OK, @{ Text; Action; Enabled; Glyph (an icon) }; they do not close the window
 # $Check: a check box under the text, unticked; ticked or not after the window: $script:DialogChecked
-# $Rows: lines under the text, @{ Text; HelpTitle; Help }, each with a "?" button (its Help in a window),
+# $Rows: lines under the text, @{ Text; HelpTitle; Help }, each with a button «О модуле» (its Help in a window),
 # under the title $RowsTitle; $Tail: text under the rows
 $DialogChecked = $false
 function Show-Dialog([string]$Title, [string]$Text, [string]$Kind = 'Information', [switch]$YesNo, [string]$Heading, [object[]]$Extra, [string]$Check, [object[]]$Rows, [string]$RowsTitle, [string]$Tail) {
@@ -1860,11 +1944,15 @@ function Show-Dialog([string]$Title, [string]$Text, [string]$Kind = 'Information
             $table.Margin = New-Object System.Windows.Forms.Padding 0
             $n = 0
             foreach ($r in @($Rows)) {
-                $t = New-TextBlock "• $($r.Text)" 500 $f.Font
+                $t = New-TextBlock "• $($r.Text)" 420 $f.Font
                 $t.Anchor = [System.Windows.Forms.AnchorStyles]::Left
                 $t.Margin = New-Object System.Windows.Forms.Padding 0, 4, 0, 4
                 $table.Controls.Add($t, 0, $n)
-                if ($r.Help) { $table.Controls.Add((New-HelpButton $r.HelpTitle $r.Help), 1, $n) }
+                if ($r.Help) {
+                    $mb = New-ModuleInfoButton $r.HelpTitle $r.Help
+                    $mb.Margin = New-Object System.Windows.Forms.Padding 12, 2, 0, 2
+                    $table.Controls.Add($mb, 1, $n)
+                }
                 $n++
             }
             $stack.Controls.Add($table)
@@ -1928,9 +2016,25 @@ function Show-Error([string]$Text) { [void](Show-Dialog $AppName $Text 'Error') 
 
 function Confirm-Action([string]$Text) { (Show-Dialog $AppName $Text 'Question' -YesNo) -eq [System.Windows.Forms.DialogResult]::Yes }
 
-# For menu clicks: an error is logged and shown, not lost
+# Where an error happened, for the log (2026-12-19: "You cannot call a method on a null-valued
+# expression" alone did not say where): the line and its code, then the chain of functions
+function Get-ErrorPlace($Err) {
+    try {
+        $inv = $Err.InvocationInfo
+        $code = if ($inv -and $inv.Line) { ($inv.Line.Trim() -replace '\s+', ' ') } else { '' }
+        if ($code.Length -gt 120) { $code = $code.Substring(0, 117) + '...' }
+        $calls = @("$($Err.ScriptStackTrace)" -split "`r?`n" | Where-Object { $_ -match '^at (\S+), .*: line (\d+)' } |
+            ForEach-Object { "$($Matches[1]):$($Matches[2])" } | Where-Object { $_ -notmatch '^<ScriptBlock>' } | Select-Object -First 4)
+        $where = if ($inv -and $inv.ScriptLineNumber) { "строка $($inv.ScriptLineNumber)" } else { '' }
+        $parts = @($where, $(if ($code) { "«$code»" }), $(if ($calls.Count) { 'в ' + ($calls -join ' <- ') })) | Where-Object { $_ }
+        if ($parts.Count) { return " [$($parts -join ', ')]" }
+    } catch { }
+    ''
+}
+
+# For menu clicks: an error is logged (with where it happened) and shown, not lost
 function Invoke-Safely([scriptblock]$Action) {
-    try { & $Action } catch { Write-TrayLog "ОШИБКА: $_"; Show-Error "$_" }
+    try { & $Action } catch { Write-TrayLog "ОШИБКА: $_$(Get-ErrorPlace $_)"; Show-Error "$_" }
 }
 
 # For timers: an error is only logged, once until it changes (no message box every minute)
@@ -1938,7 +2042,7 @@ $LastQuietError = $null
 function Invoke-Quietly([scriptblock]$Action) {
     try { & $Action; $script:LastQuietError = $null }
     catch {
-        if ("$_" -ne $script:LastQuietError) { Write-TrayLog "ОШИБКА (в фоне): $_" }
+        if ("$_" -ne $script:LastQuietError) { Write-TrayLog "ОШИБКА (в фоне): $_$(Get-ErrorPlace $_)" }
         $script:LastQuietError = "$_"
     }
 }
@@ -2110,6 +2214,21 @@ function New-HelpButton([string]$Title, [string]$Text) {
     $b
 }
 
+# "О модуле": what a module does, behind a button with the Info icon (as «Об утилите» in the menu)
+# and a caption (2026-12-19: a bare "?" did not say what it opens). In the settings of a module and
+# in the rows of «Об утилите»
+function New-ModuleInfoButton([string]$Name, [string]$Text) {
+    $b = New-Button
+    $b.Text = 'О модуле'
+    $b.AutoSize = $true
+    $b.TabStop = $false
+    try { $b.Image = Get-CachedIcon 0xE946 (Get-IconColor $null) ([Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)) } catch { }
+    $b.Tag = @{ Title = "О модуле: $Name"; Text = $Text }
+    $b.add_Click({ $h = $this.Tag; [void](Show-Dialog $h.Title $h.Text 'Information') })
+    $b.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $b
+}
+
 function Show-Settings([string]$Title, [string]$Path, $Defs, [string]$Note) {
     if (-not (Test-Path -LiteralPath $Path)) { [void](Repair-SettingsFiles) }
     if (-not (Test-Path -LiteralPath $Path)) { Show-Error "Нет файла $Path и его не удалось создать"; return $null }
@@ -2165,15 +2284,7 @@ function Show-Settings([string]$Title, [string]$Path, $Defs, [string]$Note) {
     if ($Note) {
         # what the module does: a button with the Info icon (as «Об утилите» in the menu) and a caption,
         # at the left of the bottom row (2026-12-19: a bare "?" there did not say what it opens)
-        $name = $Title -replace '^Настройки:\s*', ''
-        $help = New-Button
-        $help.Text = 'О модуле'
-        $help.AutoSize = $true
-        $help.TabStop = $false
-        try { $help.Image = Get-CachedIcon 0xE946 (Get-IconColor $null) ([Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)) } catch { }
-        $help.Tag = @{ Title = "О модуле: $name"; Text = $Note }
-        $help.add_Click({ $h = $this.Tag; [void](Show-Dialog $h.Title $h.Text 'Information') })
-        $help.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+        $help = New-ModuleInfoButton ($Title -replace '^Настройки:\s*', '') $Note
         $help.Margin = New-Object System.Windows.Forms.Padding 3, 12, 3, 3
         $grid.Controls.Add($help, 0, $row)
     }
@@ -2324,10 +2435,18 @@ $ClearConfirm = "Очистить лог утилиты?`n`nУдалятся в�
 $ClearWindowsCheck = 'Также очистить журналы Windows'
 $WindowsClearConfirm = "Вы уверены, что хотите очистить журналы Windows?`n`nВ Просмотре событий будут удалены все записи журналов «Система», «Приложение» и журнала Wi-Fi (WLAN-AutoConfig). Это необратимо: история сбоев, синих экранов, отключений Wi-Fi и падений программ пропадёт, и по ней уже нельзя будет искать причину проблем."
 
-# Adds the new events of Windows; an error is logged and comes back as a text (the log is shown anyway)
-function Invoke-ReportUpdate {
-    try { [void](Update-ReportLog); $null }
-    catch { Write-TrayLog "ОШИБКА сбора событий Windows: $_"; "$_" }
+# The note under the log in its window: adding events, their error, or how much is shown
+function Set-ReportNote($Note) {
+    if (-not $Note -or $Note.IsDisposed) { return }
+    $Note.Text = if (Test-ReportRunning) { 'Добавляются новые события Windows...' }
+        elseif ($global:ReportError) { "События Windows не добавлены: $(Limit-Text $global:ReportError 120)" }
+        else { "Показаны последние $ReportShownLines строк; весь файл - в Блокноте" }
+}
+
+# Adds the new events of Windows in the background; the window shows the log again when they are in
+function Update-ReportWindow($Box, $Note) {
+    [void](Start-ReportUpdate)
+    Set-ReportNote $Note
 }
 
 function Get-ReportText { (@(Read-LogTail $LogFile $ReportShownLines) -join "`r`n") }
@@ -2341,7 +2460,6 @@ function Set-ReportBox($Box) {
 # The log in a window (not modal): the newest lines at the bottom; Обновить (adds the new events first),
 # Очистить лог, the whole file in Notepad
 function Show-ReportLog {
-    $problem = Invoke-ReportUpdate
     $f = New-Form "Отчёты: лог утилиты и событий Windows ($LogFile)"
     $f.Width = 1150; $f.Height = 650
     $box = New-Object System.Windows.Forms.TextBox
@@ -2356,23 +2474,23 @@ function Show-ReportLog {
     $bar.AutoSize = $true
     $bar.Padding = New-Object System.Windows.Forms.Padding 6
     $specs = @(
-        @{ Text = 'Обновить'; Glyph = 0xE72C; Click = { $b = $this.Tag; Invoke-Safely { $p = Invoke-ReportUpdate; Set-ReportBox $b; if ($p) { Show-Error "События Windows не добавлены: $p" } } } }
-        @{ Text = 'Очистить лог'; Glyph = 0xE74D; Click = { $b = $this.Tag; Invoke-Safely { if (Invoke-ClearLog) { Set-ReportBox $b } } } }
+        @{ Text = 'Обновить'; Glyph = 0xE72C; Click = { $b = $this.Tag; Invoke-Safely { Set-ReportBox $b.Box; Update-ReportWindow $b.Box $b.Note } } }
+        @{ Text = 'Очистить лог'; Glyph = 0xE74D; Click = { $b = $this.Tag; Invoke-Safely { if (Invoke-ClearLog) { Set-ReportBox $b.Box } } } }
         @{ Text = 'Открыть в Блокноте'; Glyph = 0xE70F; Click = { Invoke-Safely { Start-Process notepad.exe -ArgumentList "`"$LogFile`"" } } }
         @{ Text = 'Папка лога'; Glyph = 0xE838; Click = { Invoke-Safely { Start-Process explorer.exe -ArgumentList "`"$LogDir`"" } } }
     )
+    $note = New-Object System.Windows.Forms.Label
+    $ui = @{ Box = $box; Note = $note }
     foreach ($s in $specs) {
         $b = New-Button
-        $b.Text = $s.Text; $b.AutoSize = $true; $b.MinimumSize = New-Object System.Drawing.Size 120, 30; $b.Tag = $box
+        $b.Text = $s.Text; $b.AutoSize = $true; $b.MinimumSize = New-Object System.Drawing.Size 120, 30; $b.Tag = $ui
         # icons like on the buttons of «Об утилите» and in the menu (Refresh, Delete, Edit, FolderOpen; 2026-12-09.4)
         try { $b.Image = Get-CachedIcon $s.Glyph (Get-IconColor $null) ([Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)) } catch { }
         $b.add_Click($s.Click)
         $bar.Controls.Add($b)
     }
-    $note = New-Object System.Windows.Forms.Label
     $note.AutoSize = $true
     $note.Margin = New-Object System.Windows.Forms.Padding 12, 9, 3, 3
-    $note.Text = if ($problem) { "События Windows не добавлены: $(Limit-Text $problem 120)" } else { "Показаны последние $ReportShownLines строк; весь файл - в Блокноте" }
     $bar.Controls.Add($note)
     $f.Controls.Add($box)
     $f.Controls.Add($bar)
@@ -2380,6 +2498,8 @@ function Show-ReportLog {
     Set-ControlTheme $f
     $f.Tag = $box
     $f.add_Shown({ Set-ReportBox $this.Tag })
+    $global:ReportWindows.Add($ui)
+    Update-ReportWindow $box $note   # the log is shown at once; the new events come in a few seconds
     $f.add_FormClosed({ $this.Dispose() })
     $f.Show()
 }
@@ -2387,6 +2507,7 @@ function Show-ReportLog {
 # Clears the log of the utility; with the box ticked also the journals of Windows, after one more
 # question (it can not be undone; "Нет" there cancels everything). $true if cleared
 function Invoke-ClearLog {
+    if (Test-ReportRunning) { Show-Note 'Отчёты' 'Сейчас добавляются события Windows: попробуйте очистить лог через несколько секунд'; return $false }
     $r = Show-Dialog $AppName $ClearConfirm 'Question' -YesNo -Check $ClearWindowsCheck
     if ($r -ne [System.Windows.Forms.DialogResult]::Yes) { return $false }
     $windows = $script:DialogChecked
@@ -2784,8 +2905,12 @@ $ReportTimer = New-Object System.Windows.Forms.Timer
 $ReportTimer.Interval = 30000
 $ReportTimer.add_Tick({
     $ReportTimer.Interval = 3600000
-    Invoke-Quietly { [void](Update-ReportLog) }
+    Invoke-Quietly { [void](Start-ReportUpdate) }   # in a process of its own: nothing waits for it
 })
+# whether Reports.ps1 has ended (then its error goes into the log, the log window shows the new lines)
+$ReportWatch = New-Object System.Windows.Forms.Timer
+$ReportWatch.Interval = 500
+$ReportWatch.add_Tick({ Invoke-Quietly { Watch-ReportUpdate } })
 $StatusTimer = New-Object System.Windows.Forms.Timer
 $StatusTimer.Interval = 60000
 $StatusTimer.add_Tick({ Invoke-Quietly { Update-Status } })
@@ -2805,6 +2930,7 @@ Invoke-Quietly { Update-Status }
 $StatusTimer.Start()
 $ParentTimer.Start()
 $ReportTimer.Start()
+$ReportWatch.Start()
 Write-TrayLog "Запущена (версия $Version)"   # only now: -Install waits for this line
 foreach ($n in $StartNotes) { Write-TrayLog $n }   # settings made again at start: after "Запущена" (2026-12-13)
 try { [LaptopHelper.SessionEndLog]::Start($LogFile, "[$LogTag] ", 'Закрыта: Windows выключается или перезагружается', 'Закрыта: выход из учётной записи') } catch { }
@@ -2812,7 +2938,7 @@ Invoke-Quietly { Update-OutdatedScripts }
 
 [System.Windows.Forms.Application]::Run()
 
-$ReportTimer.Stop(); $StatusTimer.Stop(); $ParentTimer.Stop()
+$ReportTimer.Stop(); $ReportWatch.Stop(); $StatusTimer.Stop(); $ParentTimer.Stop()
 $Tray.Visible = $false
 $Tray.Dispose()
 try { $mutex.ReleaseMutex() } catch { }
