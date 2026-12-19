@@ -9,7 +9,7 @@
 
 ![Laptop Helper Toolkit](docs/banner.png)
 
-*A Windows tray utility (PowerShell 5.1 + WinForms) for ASUS laptops with G-Helper installed (tested on the TUF Gaming A17): G-Helper power modes driven by Windows Energy Saver, junk cleanup, one log with important Windows events, and a blocker for the Copilot app that Windows 11 Home keeps reinstalling. The UI is in Russian.*
+*A Windows tray utility (PowerShell 5.1 + WinForms) for ASUS laptops with G-Helper installed (tested on the TUF Gaming A17): G-Helper power modes driven by Windows Energy Saver, Bluetooth turned off while the laptop sleeps (so it sleeps deeply), junk cleanup, one log with important Windows events, and a blocker for the Copilot app that Windows 11 Home keeps reinstalling. The UI is in Russian.*
 
 > **Неофициальный проект.** Не связан с ASUSTeK Computer Inc. и не одобрен ею. ASUS, TUF и TUF Gaming — товарные знаки их владельцев; здесь они упоминаются только чтобы указать, на каком ноутбуке утилита проверена. G-Helper — отдельный независимый проект, утилита лишь нажимает его горячие клавиши.
 
