@@ -1,4 +1,4 @@
-﻿# Bluetooth-Sleep.ps1 - version 2026-12-19.1
+﻿# Bluetooth-Sleep.ps1 - version 2026-12-19.2
 # Module "Bluetooth Sleep" of Laptop Helper Toolkit: the built-in Bluetooth (MediaTek MT7921 on the
 # TUF A17) keeps working in Modern Standby while a phone, headphones or a mouse talk to it, and the
 # laptop does not sleep deeply (USBHUB3 196 "USB device draining system power when system is idle",
@@ -13,7 +13,7 @@
 # Settings: section BluetoothSleep of settings.psd1 in the main folder. Windows PowerShell 5.1.
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-19.1'
+$Version = '2026-12-19.2'
 # The one log of the utility: Logs in its main folder (the folder above this module's); where that can
 # not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)
 $LogDir = $env:LOCALAPPDATA

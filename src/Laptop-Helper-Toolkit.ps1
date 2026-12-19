@@ -1,4 +1,4 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-19.1
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-19.2
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
@@ -48,7 +48,7 @@
 param([switch]$Install, [switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-19.1'
+$Version = '2026-12-19.2'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -2163,9 +2163,18 @@ function Show-Settings([string]$Title, [string]$Path, $Defs, [string]$Note) {
     $ok.Text = 'Сохранить'; $ok.AutoSize = $true; $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $buttons.Controls.Add($cancel); $buttons.Controls.Add($ok)
     if ($Note) {
-        $help = New-HelpButton $Title $Note
+        # what the module does: a button with the Info icon (as «Об утилите» in the menu) and a caption,
+        # at the left of the bottom row (2026-12-19: a bare "?" there did not say what it opens)
+        $name = $Title -replace '^Настройки:\s*', ''
+        $help = New-Button
+        $help.Text = 'О модуле'
+        $help.AutoSize = $true
+        $help.TabStop = $false
+        try { $help.Image = Get-CachedIcon 0xE946 (Get-IconColor $null) ([Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)) } catch { }
+        $help.Tag = @{ Title = "О модуле: $name"; Text = $Note }
+        $help.add_Click({ $h = $this.Tag; [void](Show-Dialog $h.Title $h.Text 'Information') })
         $help.Anchor = [System.Windows.Forms.AnchorStyles]::Left
-        $help.Margin = New-Object System.Windows.Forms.Padding 3, 14, 3, 3
+        $help.Margin = New-Object System.Windows.Forms.Padding 3, 12, 3, 3
         $grid.Controls.Add($help, 0, $row)
     }
     $grid.Controls.Add($buttons, 1, $row); $grid.SetColumnSpan($buttons, 2)

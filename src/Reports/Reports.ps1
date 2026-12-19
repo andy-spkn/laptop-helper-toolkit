@@ -1,4 +1,4 @@
-﻿# Reports.ps1 - version 2026-12-19.1
+﻿# Reports.ps1 - version 2026-12-19.2
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
@@ -44,7 +44,7 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-19.1'
+$Version = '2026-12-19.2'
 # The one log: Logs in the main folder of the utility (above this module's folder); %LOCALAPPDATA%
 # where that can not be made (so too when dot-sourced without a file)
 $LogDir = $env:LOCALAPPDATA
