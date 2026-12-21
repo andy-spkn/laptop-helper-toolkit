@@ -1,4 +1,4 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-19.7
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-21.1
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
@@ -52,7 +52,7 @@
 param([switch]$Install, [switch]$Uninstall, [switch]$Launch, [switch]$Pause)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-19.7'
+$Version = '2026-12-21.1'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -553,7 +553,7 @@ function Get-FileVersion([string]$Path) {
 # What every module does, for its "?" in "Об утилите"
 $ModuleInfo = [ordered]@{
     EnergySaver = @{ Name = 'G-Helper Energy Saver'; Help = 'Когда включается энергосбережение Windows или меняется питание (зарядка или батарея), переключает режим G-Helper и яркость экрана на ступень ниже или выше. Работает в фоне своей задачей Планировщика, включается и настраивается из меню.' }
-    BluetoothSleep = @{ Name = 'Bluetooth Sleep'; Help = 'Встроенный Bluetooth не даёт ноутбуку глубоко уснуть и тратит батарею во сне, пока к нему подключены телефон или наушники. Модуль выключает Bluetooth, когда гаснет экран, и включает обратно, когда экран включается. По умолчанию только на батарее.' }
+    BluetoothSleep = @{ Name = 'Bluetooth Sleep'; Help = 'Встроенный Bluetooth не даёт ноутбуку глубоко уснуть и тратит батарею во сне, пока к нему подключены телефон или наушники. Модуль выключает Bluetooth, когда гаснет экран, и включает обратно, когда экран включается. По умолчанию только на батарее. Если Bluetooth пропал (сбой адаптера) и не вернулся за минуту, показывает уведомление.' }
     Cleanup     = @{ Name = 'Очистка мусора'; Help = 'Удаляет временные файлы Windows, распакованные установщики драйверов AMD и NVIDIA, кэш оптимизации доставки и другое — что именно, выбирается в настройках. Запускается из меню; там же можно посчитать, сколько места освободится.' }
     Reports     = @{ Name = 'Отчёты'; Help = 'Собирает в общий лог утилиты важные события Windows: сбои и синие экраны, ошибки железа, диска, USB, Bluetooth и Wi-Fi, сон, гибернацию и питание, обновления Windows и драйверов, падения программ. Добавляет их раз в час и при открытии лога.' }
     CopilotBlocker = @{ Name = 'Copilot Blocker'; Help = 'Удаляет приложение Copilot, которое Windows ставит заново сама. Проверяет при входе в Windows и затем каждые несколько часов (период — в настройках); если что-то удалило, показывает уведомление.' }
@@ -2534,8 +2534,20 @@ function Update-CopilotNote {
     elseif ("$last" -match '\] ОШИБКА') { Show-Note 'Copilot Blocker' 'Не удалось удалить Copilot: подробности в логе.' 'Warning' }
 }
 
+# A notification when Bluetooth Sleep saw the Bluetooth adapter gone for a minute (2026-12-21: after a
+# firmware crash, BTHUSB 17, it usually comes back by itself in seconds; when not - a restart helps)
+function Update-BluetoothNote {
+    $last = Get-LastTagged 'Bluetooth Sleep'
+    if ($null -eq $script:BluetoothSeen) { $script:BluetoothSeen = "$last"; return }   # what was there at start: no notification
+    if ("$last" -eq $script:BluetoothSeen) { return }
+    $script:BluetoothSeen = "$last"
+    if ("$last" -match '\] Bluetooth пропал и не вернулся') { Show-Note 'Bluetooth' 'Bluetooth отвалился и не вернулся за минуту. Перезагрузите ноутбук; не поможет - выключите его, отключите зарядку и подержите кнопку питания 30 с.' 'Warning' }
+    elseif ("$last" -match '\] .*не удалось включить Bluetooth за') { Show-Note 'Bluetooth' 'Bluetooth не включился после сна: подробности в логе. Попробуйте включить его в быстрых настройках.' 'Warning' }
+}
+
 function Update-Status {
     Invoke-Quietly { Update-CopilotNote }
+    Invoke-Quietly { Update-BluetoothNote }
     $states = Get-AllStates
     $problems = @()
     foreach ($one in $Scripts) {

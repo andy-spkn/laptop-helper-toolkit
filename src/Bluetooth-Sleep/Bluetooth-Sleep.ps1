@@ -1,4 +1,4 @@
-﻿# Bluetooth-Sleep.ps1 - version 2026-12-19.7
+﻿# Bluetooth-Sleep.ps1 - version 2026-12-21.1
 # Module "Bluetooth Sleep" of Laptop Helper Toolkit: the built-in Bluetooth (MediaTek MT7921 on the
 # TUF A17) keeps working in Modern Standby while a phone, headphones or a mouse talk to it, and the
 # laptop does not sleep deeply (USBHUB3 196 "USB device draining system power when system is idle",
@@ -7,13 +7,16 @@
 # only if it was on before and only on battery (OnlyOnBattery). A Bluetooth that the user turned off
 # himself stays off. Turned off by this script and the computer restarted or the script stopped:
 # turned on again at the next start (Logs\BluetoothSleep.state).
-# Event-driven, no polling: Windows notifies the script when the screen (GUID_CONSOLE_DISPLAY_STATE)
+# Event-driven: Windows notifies the script when the screen (GUID_CONSOLE_DISPLAY_STATE)
 # or the power source (GUID_ACDC_POWER_SOURCE) changes. Bluetooth is switched like the switch in Quick
 # Settings (Windows.Devices.Radios), not by disabling the device. Only one copy runs at a time.
+# While the screen is on it also looks every 15 s whether the adapter is still there (2026-12-21): gone
+# for a minute (the driver unloaded after a firmware crash, BTHUSB 17) - a line in the log, and the
+# utility shows it as a notification.
 # Settings: section BluetoothSleep of settings.psd1 in the main folder. Windows PowerShell 5.1.
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-19.7'
+$Version = '2026-12-21.1'
 # The one log of the utility: Logs in its main folder (the folder above this module's); where that can
 # not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)
 $LogDir = $env:LOCALAPPDATA
@@ -153,10 +156,22 @@ $AsTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
 } | Select-Object -First 1
 
+# The innermost message of an error: a failed WinRT task comes wrapped in AggregateException and
+# MethodInvocationException ("One or more errors occurred.", 21.12.2026) - the real cause is inside
+function Get-ErrorText($Err) {
+    $e = if ($Err -is [Management.Automation.ErrorRecord]) { $Err.Exception } else { $Err }
+    if ($e -isnot [Exception]) { return "$Err" }
+    while ($e.InnerException) { $e = $e.InnerException }
+    $text = "$($e.Message)".Trim()
+    if ($e.HResult -and $e.HResult -ne -2146233088) { $text += ' (0x{0:X8})' -f $e.HResult }   # not the generic COR_E_EXCEPTION
+    $text
+}
+
 # The result of a WinRT operation; an exception after 10 s
 function Wait-WinRt($Operation, [type]$ResultType) {
     $task = $AsTask.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
-    if (-not $task.Wait(10000)) { throw 'Windows не ответила за 10 с' }
+    try { $done = $task.Wait(10000) } catch { throw (Get-ErrorText $_) }
+    if (-not $done) { throw 'Windows не ответила за 10 с' }
     $task.Result
 }
 
@@ -183,7 +198,7 @@ function Set-BluetoothState([string]$State) {
         $res = Wait-WinRt ($r.SetStateAsync([Windows.Devices.Radios.RadioState]$State)) ([Windows.Devices.Radios.RadioAccessStatus])
         if ("$res" -ne 'Allowed') { return "Windows не дала переключить ($res)" }
         $null
-    } catch { "$_" }
+    } catch { Get-ErrorText $_ }
 }
 
 function Set-StateFile([bool]$On) {
@@ -193,13 +208,48 @@ function Set-StateFile([bool]$On) {
     } catch { }
 }
 
-# Bluetooth back on, if this script turned it off. $Why: the start of the log line
-function Restore-Bluetooth([string]$Why) {
-    if (-not [IO.File]::Exists($StateFile)) { return }
-    $err = Set-BluetoothState 'On'
-    if ($err) { Write-Log "$Why -> не удалось включить Bluetooth: $err"; return }   # the state file stays: tried again next time
-    Set-StateFile $false
-    Write-Log "$Why -> Bluetooth включён обратно"
+# Bluetooth back on, if this script turned it off. $Why: the start of the log line. Right away; failed -
+# again in 5 s, 3 tries in all (21.12.2026: right after waking from hibernation the adapter did not
+# answer, one try failed). The screen off again in between: no more tries. All failed: the state file
+# stays - tried again when the adapter is back (Watch-Adapter) and at the next wake. $true if on
+function Restore-Bluetooth([string]$Why, [int]$Tries = 3) {
+    if (-not [IO.File]::Exists($StateFile)) { return $true }
+    $err = $null
+    for ($i = 1; $i -le $Tries; $i++) {
+        if ($i -gt 1) {
+            Start-Sleep -Seconds 5
+            if ([BluetoothSleepWatch]::DisplayOff) { Write-Log "$Why -> Bluetooth не включился ($err), экран снова погас: включу при следующем пробуждении"; return $false }
+        }
+        $err = Set-BluetoothState 'On'
+        if (-not $err) {
+            Set-StateFile $false
+            Write-Log "$Why -> Bluetooth включён обратно$(if ($i -gt 1) { " (с $i-й попытки)" })"
+            return $true
+        }
+    }
+    Write-Log "$Why -> не удалось включить Bluetooth за $Tries $(if ($Tries -eq 1) { 'попытку' } else { 'попытки' }): $err"
+    $false
+}
+
+# Every 15 s while the screen is on: has the adapter gone (BTHUSB 17: the driver unloaded)? Usually
+# it comes back by itself in a few seconds; gone for 1 min - a line the utility shows as a notification
+# (BtLostText). Back after that - a line too. Back and still off because of this script - turned on
+$BtLostText = 'Bluetooth пропал и не вернулся за минуту - перезагрузите ноутбук'
+$script:GoneSince = $null
+$script:GoneTold = $false
+function Watch-Adapter {
+    try { $state = Get-BluetoothState } catch { return }   # Windows did not answer: no conclusion
+    if ($state -in 'none', 'Unknown', 'Disabled') {
+        if (-not $script:GoneSince) { $script:GoneSince = Get-Date }
+        if (-not $script:GoneTold -and ((Get-Date) - $script:GoneSince).TotalSeconds -ge 60) {
+            $script:GoneTold = $true
+            Write-Log $BtLostText
+        }
+        return
+    }
+    if ($script:GoneTold) { Write-Log "Bluetooth снова на месте (пропадал на $([int]((Get-Date) - $script:GoneSince).TotalMinutes) мин)" }
+    $script:GoneSince = $null; $script:GoneTold = $false
+    if ($state -eq 'Off' -and [IO.File]::Exists($StateFile)) { [void](Restore-Bluetooth 'Адаптер Bluetooth снова доступен' 1) }
 }
 
 $SettingsRead = Read-ModuleSettings $DefaultSettings
@@ -210,18 +260,19 @@ Write-Log "Запущен (версия $Version)"
 if ($SettingsRead.Note) { Write-Log $SettingsRead.Note }
 # turned off by the last run and never turned on again (restart, crash, update): on again now,
 # unless the screen is off right now (then it stays off until the screen comes back)
-if (-not [BluetoothSleepWatch]::DisplayOff) { Restore-Bluetooth 'Остался выключенным с прошлого раза' }
+if (-not [BluetoothSleepWatch]::DisplayOff) { [void](Restore-Bluetooth 'Остался выключенным с прошлого раза') }
 
 $wasOff = [BluetoothSleepWatch]::DisplayOff
 while ($true) {
-    [void][BluetoothSleepWatch]::WaitForChange(-1)
+    $changed = [BluetoothSleepWatch]::WaitForChange(15000)
     $off = [BluetoothSleepWatch]::DisplayOff
+    if (-not $changed) { if (-not $off) { Watch-Adapter }; continue }   # 15 s, nothing changed: look at the adapter
     if ($off -eq $wasOff) { continue }   # only the power source changed (or dimmed <-> on)
     $wasOff = $off
     if ($off) {
         if ($OnlyOnBattery -and -not [BluetoothSleepWatch]::OnBattery) { continue }
         if ([IO.File]::Exists($StateFile)) { continue }   # already off because of us
-        try { $state = Get-BluetoothState } catch { Write-Log "Экран погас: не удалось узнать состояние Bluetooth: $_"; continue }
+        try { $state = Get-BluetoothState } catch { Write-Log "Экран погас: не удалось узнать состояние Bluetooth: $(Get-ErrorText $_)"; continue }
         if ($state -ne 'On') { continue }   # off by the user, or no adapter: nothing to do, nothing to restore
         # the state file first: if Windows ends the process right after the switch, it is still turned on again
         Set-StateFile $true
@@ -229,6 +280,7 @@ while ($true) {
         if ($err) { Set-StateFile $false; Write-Log "Экран погас -> не удалось выключить Bluetooth: $err"; continue }
         Write-Log "Экран погас$(if ([BluetoothSleepWatch]::OnBattery) { ' (батарея)' } else { ' (зарядка)' }) -> Bluetooth выключен на время сна"
     } else {
-        Restore-Bluetooth 'Экран включился'
+        $script:GoneSince = $null   # the time asleep does not count as gone
+        [void](Restore-Bluetooth 'Экран включился')
     }
 }

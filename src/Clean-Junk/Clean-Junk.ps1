@@ -1,4 +1,4 @@
-﻿# Clean-Junk.ps1 - version 2026-12-19.7
+﻿# Clean-Junk.ps1 - version 2026-12-21.1
 # Removes Windows junk from drive C: (ASUS TUF A17), what is safe to remove without asking each time:
 #   - temporary files of the user (%TEMP%) and of Windows (C:\Windows\Temp);
 #   - unpacked driver installers: C:\AMD, C:\NVIDIA, C:\ProgramData\NVIDIA Corporation\Downloader;
@@ -28,7 +28,7 @@
 param([switch]$Preview, [switch]$Components)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-19.7'
+$Version = '2026-12-21.1'
 
 # Defaults; section Cleanup of settings.psd1 in the main folder overrides them
 $DefaultSettings = @{
@@ -262,8 +262,16 @@ function Invoke-Target($T, [DateTime]$Cutoff, [bool]$Count, [bool]$Elevated) {
             $res.Found = Get-FolderSize $T.Paths
             if (-not $Count -and $res.Found) {
                 try {
-                    Delete-DeliveryOptimizationCache -Force -ErrorAction Stop
-                    $res.Freed = $res.Found - (Get-FolderSize $T.Paths)
+                    # 2026-12-21: 1,93 ГБ found, 22,9 МБ freed - the rest were files pinned by Windows
+                    # Update (pieces of updates not installed yet); -IncludePinnedFiles (newer Windows 11)
+                    # takes them too. The service deletes in the background: the size is looked at for up to 20 s
+                    $cmd = Get-Command Delete-DeliveryOptimizationCache -ErrorAction Stop
+                    if ($cmd.Parameters.ContainsKey('IncludePinnedFiles')) { Delete-DeliveryOptimizationCache -IncludePinnedFiles -Force -ErrorAction Stop }
+                    else { Delete-DeliveryOptimizationCache -Force -ErrorAction Stop }
+                    $left = Get-FolderSize $T.Paths
+                    for ($i = 0; $i -lt 10 -and $left -gt 0; $i++) { Start-Sleep -Seconds 2; $left = Get-FolderSize $T.Paths }
+                    $res.Freed = [Math]::Max([int64]0, $res.Found - $left)
+                    if ($left -ge 50MB) { $res.Note = "осталось $(Format-Size $left): Windows держит их для обновлений, которые ещё скачиваются или ставятся" }
                 } catch { $res.Note = "не удалось: $($_.Exception.Message)" }
             }
         }

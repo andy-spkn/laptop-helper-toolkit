@@ -1,4 +1,4 @@
-﻿# Reports.ps1 - version 2026-12-19.7
+﻿# Reports.ps1 - version 2026-12-21.1
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
@@ -44,7 +44,7 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-19.7'
+$Version = '2026-12-21.1'
 # The one log: Logs in the main folder of the utility (above this module's folder); %LOCALAPPDATA%
 # where that can not be made (so too when dot-sourced without a file)
 $LogDir = $env:LOCALAPPDATA
@@ -469,6 +469,45 @@ function Get-UsbDeviceName([string]$Message) {
     if ($name) { "USB-устройство $name ($vid`:$pid4)" } else { "USB-устройство $vid`:$pid4" }
 }
 
+# Was the laptop on the charger at $Time: by the last Kernel-Power 105 (power source change) before it;
+# none before - the opposite of the first one after it; none at all - the power source now.
+# $null if unknown (2026-12-20, for the USBHUB3 196 line)
+function Test-OnChargerAt([DateTime]$Time) {
+    $f = @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 105 }
+    try {
+        $before = Get-WinEvent -FilterHashtable ($f + @{ EndTime = $Time }) -MaxEvents 1 -ErrorAction Stop
+        $ac = Get-Prop $before 0
+        if ($null -ne $ac) { return [bool]$ac }
+    } catch { }
+    try {
+        $after = @(Get-WinEvent -FilterHashtable ($f + @{ StartTime = $Time }) -Oldest -ErrorAction Stop | Select-Object -First 1)
+        if ($after.Count) { $ac = Get-Prop $after[0] 0; if ($null -ne $ac) { return -not [bool]$ac }; return $null }
+    } catch { }
+    try {
+        $bat = @(Get-CimInstance Win32_Battery -ErrorAction Stop)
+        if ($bat.Count) { return [int]$bat[0].BatteryStatus -ne 1 }   # 1: on battery
+    } catch { }
+    $null
+}
+
+# After BTHUSB 17 (the adapter failed, the driver unloaded): did Bluetooth come back? BTHUSB 18 (the
+# adapter started) within 60 s - " -> Bluetooth перезапустился сам через N с"; none and the crash is
+# recent (2 h) - by the adapter now: working or not. Older and no 18: nothing said (2026-12-21)
+function Get-BluetoothRecovery([DateTime]$Time) {
+    try {
+        $f = @{ LogName = 'System'; ProviderName = 'BTHUSB'; Id = 18; StartTime = $Time; EndTime = $Time.AddSeconds(60) }
+        $up = @(Get-WinEvent -FilterHashtable $f -Oldest -ErrorAction Stop | Select-Object -First 1)
+        if ($up.Count) { return " -> Bluetooth перезапустился сам через $([int][Math]::Max(1, ($up[0].TimeCreated - $Time).TotalSeconds)) с" }
+    } catch { }
+    if (((Get-Date) - $Time).TotalHours -gt 2) { return '' }
+    try {
+        $bt = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass = 'Bluetooth' AND DeviceID LIKE 'USB%'" -ErrorAction Stop)
+        if (-not $bt.Count) { return ' -> адаптера Bluetooth сейчас нет: перезагрузите ноутбук' }
+        if (@($bt | Where-Object { "$($_.Status)" -eq 'OK' }).Count) { return ' -> Bluetooth потом заработал' }
+        return ' -> Bluetooth не вернулся: перезагрузите ноутбук'
+    } catch { '' }
+}
+
 function Get-EventEntry($E, $S) {
     $p = "$($E.ProviderName)" -replace '^Microsoft-Windows-', ''
     $id = [int]$E.Id
@@ -500,11 +539,22 @@ function Get-EventEntry($E, $S) {
         if ($p -eq 'USBXHCI' -and $bad) { return @{ Tag = 'USB'; Text = "USBXHCI $id`: $(& $first)" } }
         if ($p -eq 'USB-USBHUB3' -and $id -eq 196) {
             # Windows writes it again and again while the device stays: once a day is enough
-            return @{ Tag = 'USB'; Text = "$(Get-UsbDeviceName "$($E.Message)") мешает глубокому сну и тратит батарею во сне (USBHUB3 196)"; Once = $true; Key = "usb196:$($E.TimeCreated.ToString('yyyy-MM-dd', $Invariant))" }
+            # 2026-12-20: on the charger it costs no battery - said so; its own once-a-day key, so a
+            # later one on battery is still written
+            $day = $E.TimeCreated.ToString('yyyy-MM-dd', $Invariant)
+            $dev = Get-UsbDeviceName "$($E.Message)"
+            if (Test-OnChargerAt $E.TimeCreated) {
+                return @{ Tag = 'USB'; Text = "$dev мешает глубокому сну (USBHUB3 196; был на зарядке - батарея не тратится)"; Once = $true; Key = "usb196:$day`:ac" }
+            }
+            return @{ Tag = 'USB'; Text = "$dev мешает глубокому сну и тратит батарею во сне (USBHUB3 196)"; Once = $true; Key = "usb196:$day" }
         }
     }
     if ($S.BtWifi) {
-        if ($p -eq 'BTHUSB' -and $bad) { return @{ Tag = 'Bluetooth'; Text = "BTHUSB $id`: $(& $first)" } }
+        if ($p -eq 'BTHUSB' -and $bad) {
+            $text = "BTHUSB $id`: $(& $first)"
+            if ($id -eq 17) { $text += Get-BluetoothRecovery $E.TimeCreated }
+            return @{ Tag = 'Bluetooth'; Text = $text }
+        }
         if ($p -match '^mtk' -and $bad) {
             $tag = if ($p -match 'bt') { 'Bluetooth' } else { 'Wi-Fi' }
             return @{ Tag = $tag; Text = "$p $id`: $(& $first)" }
