@@ -1,4 +1,4 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-21.1
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-22.1
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
@@ -52,7 +52,7 @@
 param([switch]$Install, [switch]$Uninstall, [switch]$Launch, [switch]$Pause)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-21.1'
+$Version = '2026-12-22.1'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -758,12 +758,97 @@ function Get-ScriptState($Task, [bool]$Running) {
     'stopped'
 }
 
-# State of every script: @{ Id = state }, with one process listing and one task query
+# State of every script: @{ Id = state }, with one process listing and one task query, asked now
+# (it waits for Windows: the menu and the timer use Start-StateRefresh)
 function Get-AllStates {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $procs = Get-PowerShellProcesses
+    $procsMs = $clock.ElapsedMilliseconds
+    $tasks = @{}
+    foreach ($one in $Scripts) { $tasks[$one.Task] = Get-TaskInfo $one.Task }
+    Save-States $procs $tasks $procsMs ($clock.ElapsedMilliseconds - $procsMs)
+    $global:StateCache.States
+}
+
+# The last known states: @{ States; Tasks; ProcsMs; TasksMs }. The menu is built from them at once
+# (2026-12-22: asking Windows on every opening took up to 601 ms); Start-StateRefresh asks again in
+# the background. $StateTurn: a background answer older than a newer reading is thrown away.
+# $global: - timers and clicks use them
+$global:StateCache = $null
+$global:StateTurn = 0
+$global:StateJob = $null
+function Save-States($Processes, $Tasks, [int]$ProcsMs, [int]$TasksMs) {
+    $global:StateTurn++
+    $global:StateCache = @{ States = (ConvertTo-States $Processes $Tasks); Tasks = $Tasks; ProcsMs = $ProcsMs; TasksMs = $TasksMs }
+}
+
+# Runs in a runspace of its own (another thread): the processes and the tasks, nothing of the
+# utility's functions is there. $Native: the type LaptopHelper.Native, $null - through WMI
+$StateCollector = {
+    param($Native, [int]$Self, [string[]]$Names)
+    $ErrorActionPreference = 'Stop'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $procs = $null
+    if ($Native) {
+        $procs = @(foreach ($id in $Native::PowerShellPids()) { [pscustomobject]@{ ProcessId = $id; CommandLine = $Native::CommandLine($id) } })
+        if (-not @($procs | Where-Object { $_.ProcessId -eq $Self -and $_.CommandLine }).Count) { $procs = $null }
+    }
+    if ($null -eq $procs) { $procs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" | Select-Object ProcessId, CommandLine) }
+    $procsMs = $clock.ElapsedMilliseconds
+    $words = @{ 0 = 'Unknown'; 1 = 'Disabled'; 2 = 'Queued'; 3 = 'Ready'; 4 = 'Running' }
+    $service = New-Object -ComObject Schedule.Service
+    $service.Connect()
+    $folder = $service.GetFolder('\')
+    $tasks = @{}
+    foreach ($name in $Names) {
+        try {
+            $t = $folder.GetTask($name)
+            $last = $null
+            try { if ($t.LastRunTime -and ([DateTime]$t.LastRunTime).Year -gt 2000) { $last = [DateTime]$t.LastRunTime } } catch { }
+            $tasks[$name] = [pscustomobject]@{ TaskName = $name; State = $words[[int]$t.State]; LastRun = $last }
+        } catch {
+            $e = $_.Exception
+            while ($e.InnerException) { $e = $e.InnerException }
+            if ($e.HResult -ne -2147024894) { throw }   # 0x80070002: no such task
+            $tasks[$name] = $null
+        }
+    }
+    @{ Processes = $procs; Tasks = $tasks; ProcsMs = $procsMs; TasksMs = $clock.ElapsedMilliseconds - $procsMs }
+}
+
+# Asks for the states in the background; Watch-StateRefresh (the timer $StateWatch) takes the answer
+function Start-StateRefresh {
+    $job = $global:StateJob
+    if ($job -and $job.Clock.Elapsed.TotalSeconds -lt 60 -and $job.Turn -eq $global:StateTurn) { return }
+    if ($job) { try { [void]$job.Shell.BeginStop($null, $null) } catch { } }   # hung or too old: left alone, a new one
+    $global:StateJob = $null
+    $native = if ($script:NativeFailed) { $null } else { 'LaptopHelper.Native' -as [type] }
+    $shell = [powershell]::Create()
+    [void]$shell.AddScript($StateCollector.ToString()).AddArgument($native).AddArgument($PID).AddArgument([string[]]@($Scripts | ForEach-Object { $_.Task }))
+    $global:StateJob = @{ Shell = $shell; Async = $shell.BeginInvoke(); Turn = $global:StateTurn; Clock = [Diagnostics.Stopwatch]::StartNew() }
+    $StateWatch.Start()
+}
+
+function Watch-StateRefresh {
+    $job = $global:StateJob
+    if (-not $job) { $StateWatch.Stop(); return }
+    if (-not $job.Async.IsCompleted) { return }
+    $global:StateJob = $null
+    $StateWatch.Stop()
+    $r = $null; $err = $null
+    try { $r = @($job.Shell.EndInvoke($job.Async))[0] } catch { $err = $_ }
+    $job.Shell.Dispose()
+    if ($job.Turn -ne $global:StateTurn) { return }   # read again meanwhile (an action from the menu)
+    if ($r) { Save-States $r.Processes $r.Tasks $r.ProcsMs $r.TasksMs } else { [void](Get-AllStates) }   # failed: here, as before
+    Update-Status -Known
+    Update-OpenMenu
+    if ($err) { throw "состояния модулей в фоне не получены: $err" }   # logged once by Invoke-Quietly
+}
+
+function ConvertTo-States($procs, $Tasks) {
     $states = @{}
     foreach ($one in $Scripts) {
-        $task = Get-TaskInfo $one.Task
+        $task = $Tasks[$one.Task]
         $running = @(Select-ScriptProcesses $one $procs (Get-ShortName (Get-ScriptPath $one))).Count -gt 0
         $state = Get-ScriptState $task $running
         if ($one.Periodic -and $state -eq 'stopped') { $state = 'idle' }   # not a problem: it runs only for its checks
@@ -2340,10 +2425,21 @@ function Invoke-ScriptAction($S, [string]$Action) {
     Update-Status
 }
 
+# The version a running module wrote at its start, $null if it is not from one of these processes
+function Get-RunningVersion($S, $Processes) {
+    try {
+        $w = ([IO.File]::ReadAllText((Join-Path $LogDir "$($S.Id).running"))).Trim() -split ' ', 2
+        if ($w.Count -eq 2 -and @($Processes | Where-Object { [int]$_.ProcessId -eq [int]$w[0] }).Count) { return $w[1] }
+    } catch { }
+    $null
+}
+
 # A script running from a file older than the one now in its folder (2026-12-13: after the update of
 # 10.12 Energy Saver kept the old code until the next restart of Windows) is restarted, and that goes
-# into the log. The version it runs is its last "Запущен (версия X)" in the log; with none there, its
-# process started before the file was written. Periodic scripts start anew for every check: not them
+# into the log. The version it runs is in Logs\<Id>.running ("<pid> <version>", written by the module at
+# its start, since 2026-12-22.1). Not there or of another process: a copy older than that - its version,
+# if known, is the last "Запущен (версия X)" in the log. (Before, with the log cleared, the time of the
+# file decided, and the time in a zip could be hours off: Bluetooth Sleep might stay old.) Periodic scripts start anew for every check: not them
 function Update-OutdatedScripts {
     $tail = $null
     foreach ($s in $Scripts) {
@@ -2364,16 +2460,18 @@ function Update-OutdatedScripts {
         if (-not $procs.Count) { continue }
         $path = Get-ScriptPath $s
         $fileVer = Get-FileVersion $path
-        if ($null -eq $tail) { $tail = @(Read-LogTail $LogFile 3000) }
-        $runVer = $null
-        foreach ($l in $tail) { if ("$l" -match "\[$([regex]::Escape($s.LogTag))\] Запущен \(версия ([^)]+)\)") { $runVer = $Matches[1] } }
         $why = $null
-        if ($runVer -and $fileVer) {
-            if ($runVer -ne $fileVer) { $why = "работал в версии $runVer, перезапущен с версией $fileVer" }
+        $runVer = Get-RunningVersion $s $procs
+        if ($runVer) {
+            if ($fileVer -and $runVer -ne $fileVer) { $why = "работал в версии $runVer, перезапущен с версией $fileVer" }
         } else {
+            # started within the last minute: may not have written it yet
             $started = $null
             try { $started = @($procs | ForEach-Object { (Get-Process -Id ([int]$_.ProcessId) -ErrorAction Stop).StartTime } | Sort-Object)[0] } catch { }
-            if ($started -and $started -lt [IO.File]::GetLastWriteTime($path)) { $why = "был запущен до обновления файла, перезапущен$(if ($fileVer) { " с версией $fileVer" })" }
+            if ($started -and ((Get-Date) - $started).TotalSeconds -lt 60) { continue }
+            if ($null -eq $tail) { $tail = @(Read-LogTail $LogFile 3000) }
+            foreach ($l in $tail) { if ("$l" -match "\[$([regex]::Escape($s.LogTag))\] Запущен \(версия ([^)]+)\)") { $runVer = $Matches[1] } }
+            $why = "работал в $(if ($runVer -and $runVer -ne $fileVer) { "версии $runVer" } else { 'старой версии' }), перезапущен$(if ($fileVer) { " с версией $fileVer" })"
         }
         if (-not $why) { continue }
         Restart-Script $s
@@ -2399,7 +2497,7 @@ function Edit-ScriptSettings($S) {
         Show-Note $S.Name 'Настройки сохранены'
         return
     }
-    if ((Get-AllStates)[$S.Id] -eq 'running') { Restart-Script $S; Show-Note $S.Name 'Настройки сохранены, скрипт перезапущен' }
+    if ((Get-AllStates)[$S.Id] -eq 'running') { Restart-Script $S; Show-Note $S.Name 'Настройки сохранены, скрипт перезапущен'; Update-Status }
     else { Show-Note $S.Name 'Настройки сохранены' }
 }
 
@@ -2545,10 +2643,11 @@ function Update-BluetoothNote {
     elseif ("$last" -match '\] .*не удалось включить Bluetooth за') { Show-Note 'Bluetooth' 'Bluetooth не включился после сна: подробности в логе. Попробуйте включить его в быстрых настройках.' 'Warning' }
 }
 
-function Update-Status {
+# -Known: by the states just read in the background, else they are read now
+function Update-Status([switch]$Known) {
     Invoke-Quietly { Update-CopilotNote }
     Invoke-Quietly { Update-BluetoothNote }
-    $states = Get-AllStates
+    $states = if ($Known) { $global:StateCache.States } else { Get-AllStates }
     $problems = @()
     foreach ($one in $Scripts) {
         if ($states[$one.Id] -ne 'stopped') { $script:StoppedSince.Remove($one.Id); continue }
@@ -2578,7 +2677,7 @@ function Exit-Tray([string]$Why) {
     [System.Windows.Forms.Application]::Exit()
 }
 
-# ---------- the menu (built anew each time it opens, so the states are current) ----------
+# ---------- the menu (built anew each time it opens, from the last known states; then they are read again) ----------
 
 function Add-Item($Items, [string]$Text, [scriptblock]$OnClick, $Tag, [bool]$Enabled = $true) {
     $item = [System.Windows.Forms.ToolStripMenuItem]::new($Text)
@@ -2760,59 +2859,90 @@ function Set-MenuIcons($Items, [int]$Size) {
     }
 }
 
+# The submenu of one script, by its state
+function Add-ScriptItems($items, $one, [string]$state, $tail) {
+    $hasFile = [IO.File]::Exists((Get-ScriptPath $one))
+    $last = Format-LastEntry (Get-LastTagged $one.LogTag $tail)
+    $info = @()
+    if ($one.Periodic -and $state -ne 'missing') {
+        $task = $global:StateCache.Tasks[$one.Task]
+        $info += if ($task -and $task.LastRun) { "Последняя проверка: $($task.LastRun.ToString('dd.MM HH:mm')), дальше раз в $(Get-TaskHours $one) ч" } else { "Проверка при входе и раз в $(Get-TaskHours $one) ч" }
+    }
+    if ($last) { $info += $last }
+    foreach ($line in $info) { [void](Add-Item $items $line $null $null $false) }
+    if ($info.Count) { Add-Separator $items }
+    if (-not $hasFile) { [void](Add-Item $items "Нет файла $($Modules[$one.Id])\$($one.File)" $null $null $false) }
+    switch ($state) {
+        'missing' {
+            [void](Add-Item $items 'Установить и запустить (задача при входе в Windows)...' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'install' } } $one $hasFile)
+            [void](Add-Item $items 'Установить выключенным (не запускать)...' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'install-off' } } $one $hasFile)
+        }
+        'disabled' {
+            [void](Add-Item $items 'Включить и запустить' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'enable' } } $one $hasFile)
+        }
+        default {
+            if ($one.Periodic) {
+                [void](Add-Item $items 'Проверить сейчас' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'check' } } $one ($hasFile -and $state -ne 'running'))
+                [void](Add-Item $items 'Выключить (не проверять)' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'disable' } } $one)
+            } else {
+                $text = if ($state -eq 'running') { 'Перезапустить' } else { 'Запустить' }
+                [void](Add-Item $items $text { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'restart' } } $one $hasFile)
+                [void](Add-Item $items 'Выключить (и не запускать при входе)' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'disable' } } $one)
+            }
+        }
+    }
+    Add-Separator $items
+    if ($SettingDefs.ContainsKey($one.Id)) {
+        [void](Add-Item $items 'Настройки...' { $t = $this.Tag; Invoke-Safely { Edit-ScriptSettings $t } } $one $hasFile)
+    }
+    if ($state -ne 'missing') {
+        Add-Separator $items
+        [void](Add-Item $items 'Удалить задачу...' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'remove' } } $one)
+    }
+}
+
+# The menu is open and the states are read again: a line whose state changed gets the new one. Its
+# submenu is made anew too, unless it is open right now (a line must not change under the mouse)
+function Update-OpenMenu {
+    if (-not $Menu.Visible) { return }
+    $changed = $false
+    $tail = $null
+    foreach ($sub in @($Menu.Items)) {
+        if ($sub -isnot [System.Windows.Forms.ToolStripMenuItem] -or $sub.Tag -isnot [hashtable] -or -not $sub.Tag.Task) { continue }
+        $one = $sub.Tag
+        $state = $global:StateCache.States[$one.Id]
+        $text = "$($one.Name): $($StateText[$state])"
+        if ($sub.Text -eq $text) { continue }
+        $sub.Text = $text
+        $changed = $true
+        if (-not $sub.DropDown.Visible) {
+            if ($null -eq $tail) { $tail = Get-LogTailLines }
+            $old = @($sub.DropDownItems)
+            Clear-MenuImages $old
+            $sub.DropDownItems.Clear()
+            foreach ($x in $old) { $x.Dispose() }
+            Add-ScriptItems $sub.DropDownItems $one $state $tail
+        }
+        Set-MenuIcons @($sub) ($Menu.ImageScalingSize.Width)
+    }
+    if ($changed) { Set-MenuTheme }
+}
+
 function Build-Menu([switch]$Warm) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $old = @($Menu.Items)
     Clear-MenuImages $old
     $Menu.Items.Clear()
     foreach ($x in $old) { $x.Dispose() }
-    $states = Get-AllStates
+    $states = if ($global:StateCache) { $global:StateCache.States } else { Get-AllStates }
     $statesMs = $clock.ElapsedMilliseconds
     $tail = Get-LogTailLines
     $logMs = $clock.ElapsedMilliseconds - $statesMs
 
     foreach ($one in $Scripts) {
         $state = $states[$one.Id]
-        $hasFile = [IO.File]::Exists((Get-ScriptPath $one))
         $sub = Add-Item $Menu.Items "$($one.Name): $($StateText[$state])" $null $one
-        $items = $sub.DropDownItems
-        $last = Format-LastEntry (Get-LastTagged $one.LogTag $tail)
-        $info = @()
-        if ($one.Periodic -and $state -ne 'missing') {
-            $task = Get-TaskInfo $one.Task
-            $info += if ($task -and $task.LastRun) { "Последняя проверка: $($task.LastRun.ToString('dd.MM HH:mm')), дальше раз в $(Get-TaskHours $one) ч" } else { "Проверка при входе и раз в $(Get-TaskHours $one) ч" }
-        }
-        if ($last) { $info += $last }
-        foreach ($line in $info) { [void](Add-Item $items $line $null $null $false) }
-        if ($info.Count) { Add-Separator $items }
-        if (-not $hasFile) { [void](Add-Item $items "Нет файла $($Modules[$one.Id])\$($one.File)" $null $null $false) }
-        switch ($state) {
-            'missing' {
-                [void](Add-Item $items 'Установить и запустить (задача при входе в Windows)...' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'install' } } $one $hasFile)
-                [void](Add-Item $items 'Установить выключенным (не запускать)...' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'install-off' } } $one $hasFile)
-            }
-            'disabled' {
-                [void](Add-Item $items 'Включить и запустить' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'enable' } } $one $hasFile)
-            }
-            default {
-                if ($one.Periodic) {
-                    [void](Add-Item $items 'Проверить сейчас' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'check' } } $one ($hasFile -and $state -ne 'running'))
-                    [void](Add-Item $items 'Выключить (не проверять)' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'disable' } } $one)
-                } else {
-                    $text = if ($state -eq 'running') { 'Перезапустить' } else { 'Запустить' }
-                    [void](Add-Item $items $text { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'restart' } } $one $hasFile)
-                    [void](Add-Item $items 'Выключить (и не запускать при входе)' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'disable' } } $one)
-                }
-            }
-        }
-        Add-Separator $items
-        if ($SettingDefs.ContainsKey($one.Id)) {
-            [void](Add-Item $items 'Настройки...' { $t = $this.Tag; Invoke-Safely { Edit-ScriptSettings $t } } $one $hasFile)
-        }
-        if ($state -ne 'missing') {
-            Add-Separator $items
-            [void](Add-Item $items 'Удалить задачу...' { $t = $this.Tag; Invoke-Safely { Invoke-ScriptAction $t 'remove' } } $one)
-        }
+        Add-ScriptItems $sub.DropDownItems $one $state $tail
     }
     Add-Separator $Menu.Items
 
@@ -2869,7 +2999,7 @@ function Build-Menu([switch]$Warm) {
     Set-MenuTheme
     $themeMs = $clock.ElapsedMilliseconds - $statesMs - $logMs - $itemsMs - $iconsMs
     # by stages (2026-12-09.2), to see what makes it slow
-    if (-not $Warm -and $clock.ElapsedMilliseconds -ge 250) { Write-TrayLog "Меню строилось $($clock.ElapsedMilliseconds) мс: состояния $statesMs, лог $logMs, пункты $itemsMs, иконки $iconsMs, тема $themeMs (кэш иконок: $($IconCache.Count)): медленно" }
+    if (-not $Warm -and $clock.ElapsedMilliseconds -ge 250) { Write-TrayLog "Меню строилось $($clock.ElapsedMilliseconds) мс: состояния $statesMs, лог $logMs, пункты $itemsMs, иконки $iconsMs, тема $themeMs (кэш иконок: $($IconCache.Count); последняя проверка состояний: процессы $($global:StateCache.ProcsMs), Планировщик $($global:StateCache.TasksMs)): медленно" }
 }
 
 # ---------- run ----------
@@ -2902,6 +3032,7 @@ $Menu.add_Opening({
         return
     }
     Invoke-Safely { Build-Menu }
+    Invoke-Quietly { Start-StateRefresh }   # what changed since then is corrected in the open menu
     $e.Cancel = $Menu.Items.Count -eq 0
 })
 # Left click opens the menu too (NotifyIcon does that only on the right click)
@@ -2925,7 +3056,11 @@ $ReportWatch.Interval = 500
 $ReportWatch.add_Tick({ Invoke-Quietly { Watch-ReportUpdate } })
 $StatusTimer = New-Object System.Windows.Forms.Timer
 $StatusTimer.Interval = 60000
-$StatusTimer.add_Tick({ Invoke-Quietly { Update-Status } })
+$StatusTimer.add_Tick({ Invoke-Quietly { Start-StateRefresh } })   # then Watch-StateRefresh: Update-Status
+# whether the states asked for in the background are there; runs only while they are being read
+$StateWatch = New-Object System.Windows.Forms.Timer
+$StateWatch.Interval = 100
+$StateWatch.add_Tick({ Invoke-Quietly { Watch-StateRefresh } })
 # Started by the task through conhost: stopping the task ends only conhost, so the tray leaves with it
 $ParentTimer = New-Object System.Windows.Forms.Timer
 $ParentTimer.Interval = 5000
@@ -2950,7 +3085,7 @@ Invoke-Quietly { Update-OutdatedScripts }
 
 [System.Windows.Forms.Application]::Run()
 
-$ReportTimer.Stop(); $ReportWatch.Stop(); $StatusTimer.Stop(); $ParentTimer.Stop()
+$ReportTimer.Stop(); $ReportWatch.Stop(); $StatusTimer.Stop(); $StateWatch.Stop(); $ParentTimer.Stop()
 $Tray.Visible = $false
 $Tray.Dispose()
 try { $mutex.ReleaseMutex() } catch { }

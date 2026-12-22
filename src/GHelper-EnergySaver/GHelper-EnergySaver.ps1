@@ -1,4 +1,4 @@
-﻿# GHelper-EnergySaver.ps1 - version 2026-12-21.1
+﻿# GHelper-EnergySaver.ps1 - version 2026-12-22.1
 # Windows Energy Saver lowers the G-Helper mode and the screen brightness by one step
 # (Modes in section EnergySaver of settings.psd1 in the main folder; the defaults are below):
 #   plugged in: OFF -> Turbo, 100%      ON -> Balanced, 75%
@@ -13,7 +13,7 @@
 # Requires Windows PowerShell 5.1 (powershell.exe).
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-21.1'
+$Version = '2026-12-22.1'
 # The one log of the utility: Logs in its main folder (the folder above this module's); where that can
 # not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)
 $LogDir = $env:LOCALAPPDATA
@@ -357,6 +357,9 @@ $handled = $null   # Energy Saver state already handled in this session ($null: 
 $waited  = $false  # the mode had to wait for unlock
 
 [EnergySaverWatch]::Start()
+# Which version runs, for the utility: after an update it restarts a module that runs from an older
+# file (2026-12-22: by the log alone it could not tell once the log was cleared)
+try { [IO.File]::WriteAllText((Join-Path $LogDir 'EnergySaver.running'), "$PID $Version") } catch { }
 Write-Log "Запущен (версия $Version)"
 # a line when Windows shuts down or the user signs out (2026-12-13): the process is ended then
 try { [SessionEndLog]::Start($LogFile, '[Energy Saver] ', 'Остановлен: Windows выключается или перезагружается', 'Остановлен: выход из учётной записи') } catch { }

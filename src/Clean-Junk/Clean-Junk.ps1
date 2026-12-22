@@ -1,4 +1,4 @@
-﻿# Clean-Junk.ps1 - version 2026-12-21.1
+﻿# Clean-Junk.ps1 - version 2026-12-22.1
 # Removes Windows junk from drive C: (ASUS TUF A17), what is safe to remove without asking each time:
 #   - temporary files of the user (%TEMP%) and of Windows (C:\Windows\Temp);
 #   - unpacked driver installers: C:\AMD, C:\NVIDIA, C:\ProgramData\NVIDIA Corporation\Downloader;
@@ -28,7 +28,7 @@
 param([switch]$Preview, [switch]$Components)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-21.1'
+$Version = '2026-12-22.1'
 
 # Defaults; section Cleanup of settings.psd1 in the main folder overrides them
 $DefaultSettings = @{
@@ -154,6 +154,56 @@ function Get-Targets {
     )
 }
 
+# The room a file really takes on the disk (2026-12-22: the Delivery Optimization cache counted as
+# 4,44 ГБ by the length of its files, but only 0,16 ГБ of the disk came free). Sparse and compressed
+# files take less than their length; a file with several hard links frees nothing until the last goes
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class JunkDisk
+{
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]   // FILETIMEs are not aligned to 8
+    struct INFO
+    {
+        public uint Attributes; public long Created, Accessed, Written;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetCompressedFileSizeW(string name, out uint high);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle file, out INFO info);
+
+    // Bytes on the disk that deleting the file frees; -1 if Windows does not say
+    public static long Size(string path)
+    {
+        string name = path.StartsWith(@"\\") ? path : @"\\?\" + path;   // longer than 260 characters too
+        uint high;
+        uint low = GetCompressedFileSizeW(name, out high);
+        if (low == 0xFFFFFFFF && Marshal.GetLastWin32Error() != 0) return -1;
+        long size = ((long)high << 32) | low;
+        if (size == 0) return 0;
+        // attributes only (0x80), everything shared: works for files open in programs too
+        using (SafeFileHandle h = CreateFileW(name, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero))
+        {
+            INFO info;
+            if (!h.IsInvalid && GetFileInformationByHandle(h, out info) && info.Links > 1) return 0;
+        }
+        return size;
+    }
+}
+'@
+} catch { }   # then by the length, as before
+function Get-DiskSize([IO.FileInfo]$File) {
+    try { $n = [JunkDisk]::Size($File.FullName); if ($n -ge 0) { return [int64]$n } } catch { }
+    [int64]$File.Length
+}
+
 # Files under a folder that are older than $Cutoff; links are not followed (a junction in %TEMP% could
 # point at anything). Returns @{ Files; Dirs } (Dirs deepest first, for removing the empty ones)
 function Get-JunkItems([string]$Root, [DateTime]$Cutoff) {
@@ -185,7 +235,7 @@ function Clear-Folders([string[]]$Paths, [DateTime]$Cutoff, [bool]$Count) {
         $items = Get-JunkItems $root $Cutoff
         $prefix = $root.TrimEnd('\') + '\'
         foreach ($f in $items.Files) {
-            $size = [int64]$f.Length
+            $size = Get-DiskSize $f
             $r.Found += $size
             # by the first folder (or file) under the root: what is big there (2026-12-17)
             $rel = $f.FullName
@@ -228,10 +278,15 @@ function Format-TargetLog($R, [bool]$Count) {
     "$($R.Name) $size$(if ($notes.Count) { " ($($notes -join '; '))" })"
 }
 
+# @{ Disk; Length }: the room the files take on the disk and the sum of their lengths
 function Get-FolderSize([string[]]$Paths) {
-    $sum = [int64]0
-    foreach ($p in @($Paths)) { foreach ($f in (Get-JunkItems $p ([DateTime]::MaxValue)).Files) { $sum += $f.Length } }
-    $sum
+    $r = @{ Disk = [int64]0; Length = [int64]0 }
+    foreach ($p in @($Paths)) {
+        foreach ($f in (Get-JunkItems $p ([DateTime]::MaxValue)).Files) {
+            try { $r.Length += [int64]$f.Length; $r.Disk += Get-DiskSize $f } catch { }   # gone meanwhile
+        }
+    }
+    $r
 }
 
 # Size of the Recycle Bin of this user (Shell: the bins of all drives)
@@ -259,8 +314,10 @@ function Invoke-Target($T, [DateTime]$Cutoff, [bool]$Count, [bool]$Elevated) {
             if ($r.Skipped) { $res.Note = "не удалось удалить $(Format-Files $r.Skipped), $(Format-Size $r.SkippedBytes): заняты или нет доступа" }
         }
         'delivery' {
-            $res.Found = Get-FolderSize $T.Paths
-            if (-not $Count -and $res.Found) {
+            $size = Get-FolderSize $T.Paths
+            $res.Found = $size.Disk
+            if ($size.Length - $size.Disk -ge 100MB) { $res.Note = "размер файлов $(Format-Size $size.Length), но на диске они занимают меньше" }
+            if (-not $Count -and $size.Length) {
                 try {
                     # 2026-12-21: 1,93 ГБ found, 22,9 МБ freed - the rest were files pinned by Windows
                     # Update (pieces of updates not installed yet); -IncludePinnedFiles (newer Windows 11)
@@ -269,9 +326,9 @@ function Invoke-Target($T, [DateTime]$Cutoff, [bool]$Count, [bool]$Elevated) {
                     if ($cmd.Parameters.ContainsKey('IncludePinnedFiles')) { Delete-DeliveryOptimizationCache -IncludePinnedFiles -Force -ErrorAction Stop }
                     else { Delete-DeliveryOptimizationCache -Force -ErrorAction Stop }
                     $left = Get-FolderSize $T.Paths
-                    for ($i = 0; $i -lt 10 -and $left -gt 0; $i++) { Start-Sleep -Seconds 2; $left = Get-FolderSize $T.Paths }
-                    $res.Freed = [Math]::Max([int64]0, $res.Found - $left)
-                    if ($left -ge 50MB) { $res.Note = "осталось $(Format-Size $left): Windows держит их для обновлений, которые ещё скачиваются или ставятся" }
+                    for ($i = 0; $i -lt 10 -and $left.Length -gt 0; $i++) { Start-Sleep -Seconds 2; $left = Get-FolderSize $T.Paths }
+                    $res.Freed = [Math]::Max([int64]0, $res.Found - $left.Disk)
+                    if ($left.Disk -ge 50MB) { $res.Note = "осталось $(Format-Size $left.Disk): Windows держит их для обновлений, которые ещё скачиваются или ставятся" }
                 } catch { $res.Note = "не удалось: $($_.Exception.Message)" }
             }
         }
@@ -301,7 +358,14 @@ function Invoke-Cleanup([bool]$Count) {
     }
     $total = [int64]0
     foreach ($r in $results) { $total += $(if ($Count) { $r.Found } else { $r.Freed }) }
-    @{ Results = $results; Total = $total; Before = $before; After = (Get-FreeSpace); Elevated = $elevated }
+    $after = Get-FreeSpace
+    $short = ''
+    if (-not $Count) {
+        # the free space may grow a little later: up to 10 s for it; still much less than removed - said
+        for ($i = 0; $i -lt 10 -and $total - ($after - $before) -ge 500MB; $i++) { Start-Sleep -Seconds 1; $after = Get-FreeSpace }
+        if ($total - ($after - $before) -ge 500MB) { $short = ", места прибавилось только на $(Format-Size (Get-SpaceGain $before $after))" }
+    }
+    @{ Results = $results; Total = $total; Before = $before; After = $after; Short = $short; Elevated = $elevated }
 }
 
 # ---------- start (the tests load the file up to this line) ----------
@@ -332,9 +396,9 @@ try {
             $parts = @($s.Results | ForEach-Object { Format-TargetLog $_ $true })
             Write-JunkLog "Подсчёт: можно освободить $(Format-Size $s.Total): $($parts -join '; ')"
         } else {
-            Write-Host "Освобождено: $(Format-Size $s.Total). Свободно на ${env:SystemDrive} $(Format-Size $s.Before) -> $(Format-Size $s.After)" -ForegroundColor Green
+            Write-Host "Освобождено: $(Format-Size $s.Total). Свободно на ${env:SystemDrive} $(Format-Size $s.Before) -> $(Format-Size $s.After)$($s.Short)" -ForegroundColor Green
             $parts = @($s.Results | ForEach-Object { Format-TargetLog $_ $false })
-            Write-JunkLog "Очищено $(Format-Size $s.Total), свободно на ${env:SystemDrive} $(Format-Size $s.Before) -> $(Format-Size $s.After): $($parts -join '; ')"
+            Write-JunkLog "Очищено $(Format-Size $s.Total), свободно на ${env:SystemDrive} $(Format-Size $s.Before) -> $(Format-Size $s.After)$($s.Short): $($parts -join '; ')"
         }
         if (-not $s.Elevated) { Write-Host 'Без прав администратора часть пунктов пропущена.' -ForegroundColor Yellow }
     }

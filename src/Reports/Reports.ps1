@@ -1,4 +1,4 @@
-﻿# Reports.ps1 - version 2026-12-21.1
+﻿# Reports.ps1 - version 2026-12-22.1
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
@@ -44,7 +44,7 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-21.1'
+$Version = '2026-12-22.1'
 # The one log: Logs in the main folder of the utility (above this module's folder); %LOCALAPPDATA%
 # where that can not be made (so too when dot-sourced without a file)
 $LogDir = $env:LOCALAPPDATA
@@ -359,6 +359,9 @@ function Get-StandbyReason($E) {
 # journal of 13.12): the battery budget of standby, the display burst on a change of power, and the
 # passage to hibernation and back
 function Test-InternalStandby([string]$Reason) {
+    # 16777220 (22.12.2026): with Fn+F11 Windows wrote, in one second, in "Sleep Button", out "16777220",
+    # in "16777220": its own step, and the short pair took the real reason with it
+    if ($Reason -eq '16777220') { return $true }
     $Reason -match '(?i)Austerity|Battery Drain Budget|Display Burst|Sleep, Hibernate|Hibernate, or Shutdown|Sleep, Hibernate, or Shutdown'
 }
 
@@ -382,6 +385,7 @@ $StandbyReasons = @{
 }
 function Format-StandbyReason([string]$Reason) {
     foreach ($k in $StandbyReasons.Keys) { if ($Reason -eq $k) { return $StandbyReasons[$k] } }
+    if ($Reason -match '^\d+$') { return "причина не указана, код $Reason" }   # a number Windows has no words for
     Limit-Text $Reason 60
 }
 
@@ -495,9 +499,9 @@ function Test-OnChargerAt([DateTime]$Time) {
 # recent (2 h) - by the adapter now: working or not. Older and no 18: nothing said (2026-12-21)
 function Get-BluetoothRecovery([DateTime]$Time) {
     try {
-        $f = @{ LogName = 'System'; ProviderName = 'BTHUSB'; Id = 18; StartTime = $Time; EndTime = $Time.AddSeconds(60) }
-        $up = @(Get-WinEvent -FilterHashtable $f -Oldest -ErrorAction Stop | Select-Object -First 1)
-        if ($up.Count) { return " -> Bluetooth перезапустился сам через $([int][Math]::Max(1, ($up[0].TimeCreated - $Time).TotalSeconds)) с" }
+        $f = @{ LogName = 'System'; ProviderName = 'BTHUSB'; Id = 17, 18; StartTime = $Time; EndTime = $Time.AddSeconds(60) }
+        $said = Get-RecoveryText $Time @(Get-WinEvent -FilterHashtable $f -Oldest -ErrorAction Stop)
+        if ($said) { return $said }
     } catch { }
     if (((Get-Date) - $Time).TotalHours -gt 2) { return '' }
     try {
@@ -506,6 +510,20 @@ function Get-BluetoothRecovery([DateTime]$Time) {
         if (@($bt | Where-Object { "$($_.Status)" -eq 'OK' }).Count) { return ' -> Bluetooth потом заработал' }
         return ' -> Bluetooth не вернулся: перезагрузите ноутбук'
     } catch { '' }
+}
+
+# What came first after the crash at $Time, by the BTHUSB 17 and 18 after it (oldest first): the
+# adapter started (18) or it crashed again (17) - then a later 18 belongs to that crash (22.12.2026:
+# one start was counted for two crashes). A 17 within 2 s is the same crash written twice. Whole
+# seconds, as in the log: lines of the same second stay equal and are joined. '' if nothing came
+function Get-RecoveryText([DateTime]$Time, $Events) {
+    foreach ($e in @($Events)) {
+        if ($e.TimeCreated -le $Time) { continue }
+        $n = [int]([Math]::Floor($e.TimeCreated.Ticks / 1e7) - [Math]::Floor($Time.Ticks / 1e7))
+        if ([int]$e.Id -eq 18) { return " -> Bluetooth перезапустился сам через $([Math]::Max(1, $n)) с" }
+        if ([int]$e.Id -eq 17 -and $n -gt 2) { return " -> снова сбой через $n с" }
+    }
+    ''
 }
 
 function Get-EventEntry($E, $S) {
