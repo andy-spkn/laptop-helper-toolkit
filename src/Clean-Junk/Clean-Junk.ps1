@@ -1,4 +1,4 @@
-﻿# Clean-Junk.ps1 - version 2026-12-22.1
+﻿# Clean-Junk.ps1 - version 2026-12-23.2
 # Removes Windows junk from drive C: (ASUS TUF A17), what is safe to remove without asking each time:
 #   - temporary files of the user (%TEMP%) and of Windows (C:\Windows\Temp);
 #   - unpacked driver installers: C:\AMD, C:\NVIDIA, C:\ProgramData\NVIDIA Corporation\Downloader;
@@ -28,7 +28,20 @@
 param([switch]$Preview, [switch]$Components)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-22.1'
+$Version = '2026-12-23.2'
+$LogTag = 'Очистка'
+# The log and the settings, the same for all modules: Common\Common.ps1 in the main folder. Without it,
+# or with one of another version (an update not copied whole), this module says so in the log and ends
+$CommonVersion = $null
+try { . (Join-Path (Split-Path $PSScriptRoot) 'Common\Common.ps1') } catch { }
+if ($CommonVersion -ne $Version) {
+    $why = if ($CommonVersion) { "Common\Common.ps1 версии $CommonVersion, а нужна $Version" } else { 'нет файла Common\Common.ps1 или он не читается' }
+    $line = '{0:yyyy-MM-dd HH:mm:ss}  [{1}] ОШИБКА: {2}. Скопируйте в папку утилиты все файлы из архива' -f (Get-Date), $LogTag, $why
+    Write-Host $line
+    try { [IO.File]::AppendAllText((Join-Path (New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path $PSScriptRoot) 'Logs')).FullName 'Laptop-Helper-Toolkit.log'), "$line`r`n", (New-Object Text.UTF8Encoding $true)) } catch { }
+    [void](Read-Host 'Нажмите Enter, чтобы закрыть окно')
+    exit 1
+}
 
 # Defaults; section Cleanup of settings.psd1 in the main folder overrides them
 $DefaultSettings = @{
@@ -42,31 +55,6 @@ $DefaultSettings = @{
     RecycleBin        = $false   # empties the Recycle Bin
 }
 
-# The one log of the utility: Logs in its main folder (the folder above this module's); where that can
-# not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)
-$LogDir = $env:LOCALAPPDATA
-if ($PSScriptRoot) {
-    try { $LogDir = (New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path $PSScriptRoot) 'Logs')).FullName } catch { }
-}
-$LogFile = Join-Path $LogDir 'Laptop-Helper-Toolkit.log'
-
-# Appends a line to the one log. The utility and its other modules write there too, and the reports
-# rewrite it in time order: a busy file is tried again for up to 3 s. $true if written
-function Add-UtilityLogLine([string]$Line, [string]$Path = $LogFile) {
-    $bytes = [Text.Encoding]::UTF8.GetBytes("$Line`r`n")
-    for ($i = 0; $i -lt 30; $i++) {
-        try {
-            $fs = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-            try {
-                if ($fs.Length -eq 0) { $fs.Write([byte[]](0xEF, 0xBB, 0xBF), 0, 3) }   # UTF-8 with BOM, as the utility writes it
-                $fs.Write($bytes, 0, $bytes.Length)
-            } finally { $fs.Dispose() }
-            return $true
-        } catch [IO.IOException] { Start-Sleep -Milliseconds 100 }
-        catch { return $false }
-    }
-    $false
-}
 
 # A line of the cleanup in the one log; if it can not be written there, %LOCALAPPDATA%\Laptop-Helper-Toolkit.log
 function Write-JunkLog([string]$Text) {
@@ -76,31 +64,7 @@ function Write-JunkLog([string]$Text) {
     [void](Add-UtilityLogLine $line)
 }
 
-# Settings: section Cleanup of settings.psd1 in the main folder of the utility, one file for all its
-# settings (2026-12-17; the utility changes it from its menu). A value that is
-# missing there or is of another kind than its default keeps the default; a file that can not be
-# read leaves all defaults. Returns @{ Values; Note } (Note: what went wrong, for the log)
-function Read-ModuleSettings([hashtable]$Defaults) {
-    $values = @{} + $Defaults
-    $file = if ($PSScriptRoot) { Join-Path (Split-Path $PSScriptRoot) 'settings.psd1' } else { $null }
-    if (-not $file -or -not [IO.File]::Exists($file)) { return @{ Values = $values; Note = 'settings.psd1 не найден, взяты значения по умолчанию' } }
-    try { $data = Import-PowerShellDataFile -Path $file }
-    catch { return @{ Values = $values; Note = "settings.psd1 не читается, взяты значения по умолчанию: $_" } }
-    $data = $data['Cleanup']
-    if ($data -isnot [hashtable]) { return @{ Values = $values; Note = 'settings.psd1: нет раздела Cleanup, взяты значения по умолчанию' } }
-    $skipped = @()
-    foreach ($k in @($Defaults.Keys)) {
-        if (-not $data.ContainsKey($k)) { $skipped += $k; continue }
-        $v = $data[$k]; $d = $Defaults[$k]
-        $same = ($d -is [bool] -and $v -is [bool]) -or ($d -is [int] -and $v -is [int]) -or
-            ($d -is [string] -and $v -is [string]) -or ($d -is [hashtable] -and $v -is [hashtable])
-        if ($same) { $values[$k] = $v } else { $skipped += $k }
-    }
-    $note = if ($skipped.Count) { "settings.psd1, раздел Cleanup: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
-    @{ Values = $values; Note = $note }
-}
-
-$SettingsRead = Read-ModuleSettings $DefaultSettings
+$SettingsRead = Read-ModuleSettings 'Cleanup' $DefaultSettings
 $Settings = $SettingsRead.Values
 
 function Test-Elevated {
@@ -233,14 +197,14 @@ function Clear-Folders([string[]]$Paths, [DateTime]$Cutoff, [bool]$Count) {
     foreach ($root in @($Paths)) {
         if (-not $root) { continue }
         $items = Get-JunkItems $root $Cutoff
-        $prefix = $root.TrimEnd('\') + '\'
+        $depth = @($root.TrimEnd('\', '/') -split '[\\/]').Count
         foreach ($f in $items.Files) {
             $size = Get-DiskSize $f
             $r.Found += $size
             # by the first folder (or file) under the root: what is big there (2026-12-17)
-            $rel = $f.FullName
-            if ($rel.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $rel = $rel.Substring($prefix.Length) }
-            $top = ($rel -split '\\')[0]
+            # by its place in the path, not by the text of the root: %TEMP% of a user with a Cyrillic name
+            # is a short 8.3 path, the files come with the long one (2026-12-23: "крупнее всего: C:")
+            $top = "$(@($f.FullName -split '[\\/]')[$depth])"
             $r.Top[$top] = [int64]$r.Top[$top] + $size
             if ($Count) { continue }
             try {

@@ -1,4 +1,4 @@
-﻿# GHelper-EnergySaver.ps1 - version 2026-12-22.1
+﻿# GHelper-EnergySaver.ps1 - version 2026-12-23.2
 # Windows Energy Saver lowers the G-Helper mode and the screen brightness by one step
 # (Modes in section EnergySaver of settings.psd1 in the main folder; the defaults are below):
 #   plugged in: OFF -> Turbo, 100%      ON -> Balanced, 75%
@@ -13,37 +13,18 @@
 # Requires Windows PowerShell 5.1 (powershell.exe).
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-22.1'
-# The one log of the utility: Logs in its main folder (the folder above this module's); where that can
-# not be made, %LOCALAPPDATA% (so too when dot-sourced without a file: the tests)
-$LogDir = $env:LOCALAPPDATA
-if ($PSScriptRoot) {
-    try { $LogDir = (New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path $PSScriptRoot) 'Logs')).FullName } catch { }
-}
-$LogFile = Join-Path $LogDir 'Laptop-Helper-Toolkit.log'
-
-# Appends a line to the one log. The utility and its other modules write there too, and the reports
-# rewrite it in time order: a busy file is tried again for up to 3 s. $true if written
-function Add-UtilityLogLine([string]$Line, [string]$Path = $LogFile) {
-    $bytes = [Text.Encoding]::UTF8.GetBytes("$Line`r`n")
-    for ($i = 0; $i -lt 30; $i++) {
-        try {
-            $fs = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-            try {
-                if ($fs.Length -eq 0) { $fs.Write([byte[]](0xEF, 0xBB, 0xBF), 0, 3) }   # UTF-8 with BOM, as the utility writes it
-                $fs.Write($bytes, 0, $bytes.Length)
-            } finally { $fs.Dispose() }
-            return $true
-        } catch [IO.IOException] { Start-Sleep -Milliseconds 100 }
-        catch { return $false }
-    }
-    $false
-}
-
-function Write-Log([string]$Text) {
-    $line = '{0:yyyy-MM-dd HH:mm:ss}  [Energy Saver] {1}' -f (Get-Date), $Text
+$Version = '2026-12-23.2'
+$LogTag = 'Energy Saver'
+# The log and the settings, the same for all modules: Common\Common.ps1 in the main folder. Without it,
+# or with one of another version (an update not copied whole), this module says so in the log and ends
+$CommonVersion = $null
+try { . (Join-Path (Split-Path $PSScriptRoot) 'Common\Common.ps1') } catch { }
+if ($CommonVersion -ne $Version) {
+    $why = if ($CommonVersion) { "Common\Common.ps1 версии $CommonVersion, а нужна $Version" } else { 'нет файла Common\Common.ps1 или он не читается' }
+    $line = '{0:yyyy-MM-dd HH:mm:ss}  [{1}] ОШИБКА: {2}. Скопируйте в папку утилиты все файлы из архива' -f (Get-Date), $LogTag, $why
     Write-Host $line
-    [void](Add-UtilityLogLine $line)   # a failed log write must not stop the script
+    try { [IO.File]::AppendAllText((Join-Path (New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path $PSScriptRoot) 'Logs')).FullName 'Laptop-Helper-Toolkit.log'), "$line`r`n", (New-Object Text.UTF8Encoding $true)) } catch { }
+    exit 1
 }
 
 trap { Write-Log "ОШИБКА: $_"; exit 1 }
@@ -313,30 +294,6 @@ $DefaultModes = @{
     Battery = @{ $false = 'Balanced', 75;  $true = 'Silent',   50 }
 }
 
-# Settings: section EnergySaver of settings.psd1 in the main folder of the utility, one file for all its
-# settings (2026-12-17; the utility changes it from its menu). A value that is
-# missing there or is of another kind than its default keeps the default; a file that can not be
-# read leaves all defaults. Returns @{ Values; Note } (Note: what went wrong, for the log)
-function Read-ModuleSettings([hashtable]$Defaults) {
-    $values = @{} + $Defaults
-    $file = if ($PSScriptRoot) { Join-Path (Split-Path $PSScriptRoot) 'settings.psd1' } else { $null }
-    if (-not $file -or -not [IO.File]::Exists($file)) { return @{ Values = $values; Note = 'settings.psd1 не найден, взяты значения по умолчанию' } }
-    try { $data = Import-PowerShellDataFile -Path $file }
-    catch { return @{ Values = $values; Note = "settings.psd1 не читается, взяты значения по умолчанию: $_" } }
-    $data = $data['EnergySaver']
-    if ($data -isnot [hashtable]) { return @{ Values = $values; Note = 'settings.psd1: нет раздела EnergySaver, взяты значения по умолчанию' } }
-    $skipped = @()
-    foreach ($k in @($Defaults.Keys)) {
-        if (-not $data.ContainsKey($k)) { $skipped += $k; continue }
-        $v = $data[$k]; $d = $Defaults[$k]
-        $same = ($d -is [bool] -and $v -is [bool]) -or ($d -is [int] -and $v -is [int]) -or
-            ($d -is [string] -and $v -is [string]) -or ($d -is [hashtable] -and $v -is [hashtable])
-        if ($same) { $values[$k] = $v } else { $skipped += $k }
-    }
-    $note = if ($skipped.Count) { "settings.psd1, раздел EnergySaver: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
-    @{ Values = $values; Note = $note }
-}
-
 # Modes from the file only if every one of the 4 cases is a known mode and a brightness of 0-100
 function Test-Modes($M) {
     if ($M -isnot [hashtable]) { return $false }
@@ -349,7 +306,7 @@ function Test-Modes($M) {
     }
     $true
 }
-$SettingsRead = Read-ModuleSettings @{ Modes = $DefaultModes }
+$SettingsRead = Read-ModuleSettings 'EnergySaver' @{ Modes = $DefaultModes }
 $Modes = $SettingsRead.Values.Modes
 if (-not (Test-Modes $Modes)) { $Modes = $DefaultModes; $SettingsRead.Note = 'settings.psd1: Modes - не полная таблица режимов и яркости, взяты значения по умолчанию' }
 $session = $null   # power source of the current session ($null: not started yet)
@@ -357,9 +314,7 @@ $handled = $null   # Energy Saver state already handled in this session ($null: 
 $waited  = $false  # the mode had to wait for unlock
 
 [EnergySaverWatch]::Start()
-# Which version runs, for the utility: after an update it restarts a module that runs from an older
-# file (2026-12-22: by the log alone it could not tell once the log was cleared)
-try { [IO.File]::WriteAllText((Join-Path $LogDir 'EnergySaver.running'), "$PID $Version") } catch { }
+Write-RunningFile 'EnergySaver'
 Write-Log "Запущен (версия $Version)"
 # a line when Windows shuts down or the user signs out (2026-12-13): the process is ended then
 try { [SessionEndLog]::Start($LogFile, '[Energy Saver] ', 'Остановлен: Windows выключается или перезагружается', 'Остановлен: выход из учётной записи') } catch { }

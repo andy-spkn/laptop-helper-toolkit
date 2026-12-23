@@ -1,4 +1,4 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-22.1
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-23.2
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
@@ -52,7 +52,7 @@
 param([switch]$Install, [switch]$Uninstall, [switch]$Launch, [switch]$Pause)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-22.1'
+$Version = '2026-12-23.2'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -69,6 +69,7 @@ $Modules = [ordered]@{
     Reports     = 'Reports'
     CopilotBlocker = 'Copilot-Blocker'
 }
+$CommonFile = Join-Path (Join-Path $Dir 'Common') 'Common.ps1'   # what the modules share; none of them starts without it
 function Get-ModuleDir([string]$Id) { Join-Path $Dir $Modules[$Id] }
 function Get-ModuleFile([string]$Id) { Join-Path (Get-ModuleDir $Id) "$($Modules[$Id]).ps1" }
 function Get-ModuleSettingsFile([string]$Id) { $TraySettingsFile }   # one file for all (2026-12-17)
@@ -559,6 +560,14 @@ $ModuleInfo = [ordered]@{
     CopilotBlocker = @{ Name = 'Copilot Blocker'; Help = 'Удаляет приложение Copilot, которое Windows ставит заново сама. Проверяет при входе в Windows и затем каждые несколько часов (период — в настройках); если что-то удалило, показывает уведомление.' }
 }
 
+# What is wrong with Common\Common.ps1 (missing, of another version than the utility), '' if nothing
+function Get-CommonProblem {
+    if (-not [IO.File]::Exists($CommonFile)) { return 'Нет файла Common\Common.ps1: модули без него не работают. Скопируйте в папку утилиты все файлы из архива.' }
+    $v = Get-FileVersion $CommonFile
+    if ($v -ne $Version) { return "Common\Common.ps1 версии $v, а утилита - ${Version}: модули не запустятся. Скопируйте в папку утилиты все файлы из архива." }
+    ''
+}
+
 # "Об утилите": @{ Heading; Text; Rows }. One version for the whole utility; a row with a "?" for every
 # module (a missing file or settings.psd1 is said in its row); script files that do not belong where
 # they lie
@@ -580,13 +589,15 @@ function Get-AboutInfo {
         $t = (@('Старые файлы настроек (все настройки теперь в settings.psd1 в папке утилиты; эти можно удалить):') + @($oldSettings | ForEach-Object { "• $_" })) -join "`r`n"
         $tail = if ($tail) { "$tail`r`n`r`n$t" } else { $t }
     }
+    $bad = Get-CommonProblem
+    if ($bad) { $tail = if ($tail) { "$bad`r`n`r`n$tail" } else { $bad } }
     @{ Heading = "$AppName, версия $Version"; Text = ($lines -join "`r`n"); Rows = $rows; Tail = $tail }
 }
 
 # Script files that are not where the utility looks: in the main folder anything but its own file, in a
 # module folder anything but its script (.bak copies are fine)
 function Get-StrayFiles {
-    $known = @{ $Dir = @(Split-Path $TrayPath -Leaf) }
+    $known = @{ $Dir = @(Split-Path $TrayPath -Leaf); (Split-Path $CommonFile) = @('Common.ps1') }
     foreach ($id in $Modules.Keys) { $known[(Get-ModuleDir $id)] = @("$($Modules[$id]).ps1") }
     foreach ($folder in @($known.Keys)) {
         if (-not [IO.Directory]::Exists($folder)) { continue }
@@ -1156,6 +1167,8 @@ function Install-Tray {
 
     Write-Host '  модули:'
     Install-Modules | ForEach-Object { Write-Host $_ }
+    $bad = Get-CommonProblem
+    if ($bad) { Write-Host "  ОШИБКА: $bad" -ForegroundColor Red; Write-TrayLog "ОШИБКА: $bad" }
     Write-Host "  settings.psd1: $(if (Initialize-SettingsFile $TraySettingsFile) { 'создан со значениями по умолчанию' } else { 'на месте' })"
     $old = @(Get-OldSettingsFiles)
     if ($old.Count) { Write-Host "  старые файлы настроек (утилита их больше не читает, можно удалить): $($old -join ', ')" -ForegroundColor Yellow }

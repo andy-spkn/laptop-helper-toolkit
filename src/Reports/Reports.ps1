@@ -1,4 +1,4 @@
-﻿# Reports.ps1 - version 2026-12-22.1
+﻿# Reports.ps1 - version 2026-12-23.2
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
@@ -44,14 +44,19 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-22.1'
-# The one log: Logs in the main folder of the utility (above this module's folder); %LOCALAPPDATA%
-# where that can not be made (so too when dot-sourced without a file)
-$LogDir = $env:LOCALAPPDATA
-if ($PSScriptRoot) {
-    try { $LogDir = (New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path $PSScriptRoot) 'Logs')).FullName } catch { }
+$Version = '2026-12-23.2'
+$LogTag = 'Отчёты'
+# The log and the settings, the same for all modules: Common\Common.ps1 in the main folder. Without it,
+# or with one of another version (an update not copied whole), this module says so in the log and ends
+$CommonVersion = $null
+try { . (Join-Path (Split-Path $PSScriptRoot) 'Common\Common.ps1') } catch { }
+if ($CommonVersion -ne $Version) {
+    $why = if ($CommonVersion) { "Common\Common.ps1 версии $CommonVersion, а нужна $Version" } else { 'нет файла Common\Common.ps1 или он не читается' }
+    $line = '{0:yyyy-MM-dd HH:mm:ss}  [{1}] ОШИБКА: {2}. Скопируйте в папку утилиты все файлы из архива' -f (Get-Date), $LogTag, $why
+    Write-Host $line
+    try { [IO.File]::AppendAllText((Join-Path (New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path $PSScriptRoot) 'Logs')).FullName 'Laptop-Helper-Toolkit.log'), "$line`r`n", (New-Object Text.UTF8Encoding $true)) } catch { }
+    exit 1
 }
-$LogFile = Join-Path $LogDir 'Laptop-Helper-Toolkit.log'
 $StateFile = Join-Path $LogDir 'Reports.state'
 $KnownFile = Join-Path $LogDir 'Reports.known'
 
@@ -65,30 +70,6 @@ $DefaultSettings = @{
     Power      = $true   # charger / battery, sleep and wake, start and shutdown
     AppCrashes = $true   # crashes and hangs of programs
     Updates    = $true   # updates of Windows and drivers installed or failed
-}
-
-# Settings: section Reports of settings.psd1 in the main folder of the utility, one file for all its
-# settings (2026-12-17; the utility changes it from its menu). A value that is
-# missing there or is of another kind than its default keeps the default; a file that can not be
-# read leaves all defaults. Returns @{ Values; Note } (Note: what went wrong, for the log)
-function Read-ModuleSettings([hashtable]$Defaults) {
-    $values = @{} + $Defaults
-    $file = if ($PSScriptRoot) { Join-Path (Split-Path $PSScriptRoot) 'settings.psd1' } else { $null }
-    if (-not $file -or -not [IO.File]::Exists($file)) { return @{ Values = $values; Note = 'settings.psd1 не найден, взяты значения по умолчанию' } }
-    try { $data = Import-PowerShellDataFile -Path $file }
-    catch { return @{ Values = $values; Note = "settings.psd1 не читается, взяты значения по умолчанию: $_" } }
-    $data = $data['Reports']
-    if ($data -isnot [hashtable]) { return @{ Values = $values; Note = 'settings.psd1: нет раздела Reports, взяты значения по умолчанию' } }
-    $skipped = @()
-    foreach ($k in @($Defaults.Keys)) {
-        if (-not $data.ContainsKey($k)) { $skipped += $k; continue }
-        $v = $data[$k]; $d = $Defaults[$k]
-        $same = ($d -is [bool] -and $v -is [bool]) -or ($d -is [int] -and $v -is [int]) -or
-            ($d -is [string] -and $v -is [string]) -or ($d -is [hashtable] -and $v -is [hashtable])
-        if ($same) { $values[$k] = $v } else { $skipped += $k }
-    }
-    $note = if ($skipped.Count) { "settings.psd1, раздел Reports: для $($skipped -join ', ') взято значение по умолчанию (нет в файле или не того вида)" } else { $null }
-    @{ Values = $values; Note = $note }
 }
 
 $TimeFormat = 'yyyy-MM-dd HH:mm:ss'
@@ -148,6 +129,7 @@ function Format-ShutdownRequest($E) {
         ((($code -band 0x00FF0000) -eq 0x00020000) -and ($code -band 0xFFFF) -in 0x10, 0x11, 0x12)
     if ($update) { return "$what для установки обновлений$who" }
     if ($name -match '^StartMenuExperienceHost\.exe$') { return "$what из меню Пуск$who" }
+    if ($name -match '^SystemSettingsAdminFlows\.exe$') { return "$what из Параметров Windows$who" }   # e.g. an update removed there
     if ($name -match '^winlogon\.exe$') { return "$what с экрана блокировки или Ctrl+Alt+Del$who" }
     $text = "$what по запросу: $name$who"
     if ($reason -and $reason -notmatch 'перечислен|не указан|No title for this reason') { $text += ", причина: $(Limit-Text (Repair-Reason $reason) 80)" }
@@ -494,15 +476,43 @@ function Test-OnChargerAt([DateTime]$Time) {
     $null
 }
 
-# After BTHUSB 17 (the adapter failed, the driver unloaded): did Bluetooth come back? BTHUSB 18 (the
-# adapter started) within 60 s - " -> Bluetooth перезапустился сам через N с"; none and the crash is
-# recent (2 h) - by the adapter now: working or not. Older and no 18: nothing said (2026-12-21)
-function Get-BluetoothRecovery([DateTime]$Time) {
-    try {
-        $f = @{ LogName = 'System'; ProviderName = 'BTHUSB'; Id = 17, 18; StartTime = $Time; EndTime = $Time.AddSeconds(60) }
-        $said = Get-RecoveryText $Time @(Get-WinEvent -FilterHashtable $f -Oldest -ErrorAction Stop)
-        if ($said) { return $said }
-    } catch { }
+# The rows of BTHUSB 17 (the adapter failed, the driver unloaded; Kind 'btcrash') get what came next.
+# Crashes that follow within 10 s with no start of the adapter (BTHUSB 18) in between are one line,
+# "(сбой ×3 за 3 с)" (2026-12-23: a line each said different things about the same start). Then: the
+# adapter started within 60 s - " -> Bluetooth перезапустился сам через N с" (from the first crash), or
+# crashed again first; neither and it was recent (2 h) - by the adapter now; older - nothing said.
+# Whole seconds, as in the log
+function Join-BluetoothCrashes($Rows) {
+    $sec = { param($a, $b) [int]([Math]::Floor($b.Ticks / 1e7) - [Math]::Floor($a.Ticks / 1e7)) }
+    $rows = @($Rows)
+    $upTo = [DateTime]::MinValue   # the crashes up to here are in a line already
+    foreach ($r in $rows) {
+        if ($r.Kind -ne 'btcrash') { $r; continue }
+        if ($r.Time -le $upTo) { continue }
+        $events = @()
+        try {
+            $f = @{ LogName = 'System'; ProviderName = 'BTHUSB'; Id = 17, 18; StartTime = $r.Time; EndTime = $r.Time.AddMinutes(5) }
+            $events = @(Get-WinEvent -FilterHashtable $f -Oldest -ErrorAction Stop | Where-Object { $_.TimeCreated -gt $r.Time })
+        } catch { }
+        $last = $r.Time
+        $tail = ''
+        foreach ($e in $events) {
+            $gap = & $sec $last $e.TimeCreated
+            if ($gap -gt 60) { break }
+            if ([int]$e.Id -eq 18) { $tail = " -> Bluetooth перезапустился сам через $([Math]::Max(1, (& $sec $r.Time $e.TimeCreated))) с"; break }
+            if ($gap -gt 10) { $tail = " -> снова сбой через $gap с"; break }
+            $last = $e.TimeCreated
+        }
+        if (-not $tail) { $tail = Get-BluetoothNow $last }
+        $upTo = $last
+        $n = @($rows | Where-Object { $_.Kind -eq 'btcrash' -and $_.Time -ge $r.Time -and $_.Time -le $last }).Count
+        $series = if ($n -gt 1) { " (сбой ×$n за $([Math]::Max(1, (& $sec $r.Time $last))) с)" } else { '' }
+        Copy-Row $r "$($r.Text)$series$tail"
+    }
+}
+
+# No event says that Bluetooth came back after the crash at $Time: is the adapter there now
+function Get-BluetoothNow([DateTime]$Time) {
     if (((Get-Date) - $Time).TotalHours -gt 2) { return '' }
     try {
         $bt = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass = 'Bluetooth' AND DeviceID LIKE 'USB%'" -ErrorAction Stop)
@@ -510,20 +520,6 @@ function Get-BluetoothRecovery([DateTime]$Time) {
         if (@($bt | Where-Object { "$($_.Status)" -eq 'OK' }).Count) { return ' -> Bluetooth потом заработал' }
         return ' -> Bluetooth не вернулся: перезагрузите ноутбук'
     } catch { '' }
-}
-
-# What came first after the crash at $Time, by the BTHUSB 17 and 18 after it (oldest first): the
-# adapter started (18) or it crashed again (17) - then a later 18 belongs to that crash (22.12.2026:
-# one start was counted for two crashes). A 17 within 2 s is the same crash written twice. Whole
-# seconds, as in the log: lines of the same second stay equal and are joined. '' if nothing came
-function Get-RecoveryText([DateTime]$Time, $Events) {
-    foreach ($e in @($Events)) {
-        if ($e.TimeCreated -le $Time) { continue }
-        $n = [int]([Math]::Floor($e.TimeCreated.Ticks / 1e7) - [Math]::Floor($Time.Ticks / 1e7))
-        if ([int]$e.Id -eq 18) { return " -> Bluetooth перезапустился сам через $([Math]::Max(1, $n)) с" }
-        if ([int]$e.Id -eq 17 -and $n -gt 2) { return " -> снова сбой через $n с" }
-    }
-    ''
 }
 
 function Get-EventEntry($E, $S) {
@@ -570,8 +566,7 @@ function Get-EventEntry($E, $S) {
     if ($S.BtWifi) {
         if ($p -eq 'BTHUSB' -and $bad) {
             $text = "BTHUSB $id`: $(& $first)"
-            if ($id -eq 17) { $text += Get-BluetoothRecovery $E.TimeCreated }
-            return @{ Tag = 'Bluetooth'; Text = $text }
+            return @{ Tag = 'Bluetooth'; Text = $text; Kind = $(if ($id -eq 17) { 'btcrash' }) }   # Join-BluetoothCrashes
         }
         if ($p -match '^mtk' -and $bad) {
             $tag = if ($p -match 'bt') { 'Bluetooth' } else { 'Wi-Fi' }
@@ -701,7 +696,7 @@ function Get-NewEntries([DateTime]$Since, $S) {
         }
     }
     if ($S.Crashes) { foreach ($d in Get-DumpEntries $Since) { $rows.Add($d) } }
-    @($rows | Sort-Object Time)
+    @(Join-BluetoothCrashes @($rows | Sort-Object Time))
 }
 
 # ---------- the log ----------
@@ -821,7 +816,7 @@ function Write-LogLines($Stream, [string[]]$Lines) {
 
 # Adds the events since the last time to the log. Returns @{ Added; Since; LogFile }
 function Update-ReportLog {
-    $read = Read-ModuleSettings $DefaultSettings
+    $read = Read-ModuleSettings 'Reports' $DefaultSettings
     $S = $read.Values
     $now = Get-Date
     $since = Read-State

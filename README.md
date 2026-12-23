@@ -86,6 +86,7 @@ src/
   Copilot-Blocker/Copilot-Blocker.ps1
   Reports/Reports.ps1
   Clean-Junk/Clean-Junk.ps1
+  Common/Common.ps1                          общее для модулей: запись в лог и чтение настроек
 ```
 
 После установки рядом появятся `settings.psd1` (все настройки) и папка `Logs` с единым логом `Laptop-Helper-Toolkit.log`.
