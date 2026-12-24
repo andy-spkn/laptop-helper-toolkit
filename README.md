@@ -37,11 +37,11 @@
 
 ## Установка
 
-<a href="https://github.com/andy-spkn/laptop-helper-toolkit/archive/refs/tags/v2026.12.23.2.zip"><img src="docs/download.png" width="230" alt="Download"></a>
+<a href="https://github.com/andy-spkn/laptop-helper-toolkit/releases/latest/download/Laptop-Helper-Toolkit.zip"><img src="docs/download.png" width="230" alt="Download"></a>
 
-1. Скачайте архив последней версии кнопкой выше и распакуйте его. Внутри одна папка `laptop-helper-toolkit-…` с номером версии, сама утилита лежит в ней в папке `src`.
-2. Создайте папку `C:\Program Files\Laptop Helper Toolkit` и скопируйте в неё всё, что лежит внутри `src` (не саму папку `src`). Остальное из архива не нужно.
-3. Дважды щёлкните **`Install and Run.cmd`** в этой папке и подтвердите запрос прав администратора. Откроется окно установки: оно снимет с файлов пометку «скачано из интернета», создаст задачу «Laptop Helper Toolkit» (запуск при входе в Windows) и запустит утилиту. В конце должно появиться «Готово», окно закрывается по Enter.
+1. Скачайте архив последней версии кнопкой выше и распакуйте его.
+2. Скопируйте папку `Laptop Helper Toolkit` из архива в `C:\Program Files`.
+3. Дважды щёлкните **`Install and Run.cmd`** в папке `C:\Program Files\Laptop Helper Toolkit` и подтвердите запрос прав администратора. Откроется окно установки: оно снимет с файлов пометку «скачано из интернета», создаст задачу «Laptop Helper Toolkit» (запуск при входе в Windows) и запустит утилиту. В конце должно появиться «Готово», окно закрывается по Enter.
 
    Если Windows предупредит о файле из интернета, нажмите «Подробнее» → «Выполнить в любом случае». Тот же результат без `.cmd` — в **Терминале (Администратор)**:
 
@@ -54,7 +54,7 @@
 ## Обновление
 
 1. Меню значка → «Закрыть утилиту».
-2. Скачайте [архив последней версии](https://github.com/andy-spkn/laptop-helper-toolkit/archive/refs/tags/v2026.12.23.2.zip) и скопируйте всё, что лежит внутри `src`, поверх старых файлов в `C:\Program Files\Laptop Helper Toolkit`. Ваш `settings.psd1` и лог не затрутся: в архиве их нет.
+2. Скачайте [архив последней версии](https://github.com/andy-spkn/laptop-helper-toolkit/releases/latest/download/Laptop-Helper-Toolkit.zip) и скопируйте папку `Laptop Helper Toolkit` из него в `C:\Program Files` с заменой файлов. Ваш `settings.psd1` и лог не затрутся: в архиве их нет.
 3. Дважды щёлкните `Install and Run.cmd`: он увидит новую версию и сам предложит установку (или выполните команду `-Install` из шага 3 установки).
 
 Если утилиту закрыли из меню, тот же `Install and Run.cmd` просто запускает её снова — без запроса прав, когда установка не нужна.

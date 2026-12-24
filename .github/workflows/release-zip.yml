@@ -1,0 +1,70 @@
+# Прикладывает к релизу Laptop-Helper-Toolkit.zip: папка «Laptop Helper Toolkit» с файлами из src
+# и README.txt с установкой и описанием версии. На этот файл ведут кнопки Download.
+# Запускается сам после Publish release; вручную: Actions → Release zip → Run workflow → тег.
+name: Release zip
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Тег релиза, например v2026.12.23.2
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  zip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Build zip
+        shell: python
+        run: |
+          import os, re, zipfile
+          tag = os.environ['TAG']
+          if not re.fullmatch(r'v\d{4}\.\d{2}\.\d{2}\.\d+', tag):
+              raise SystemExit(f'Bad tag: {tag}')
+          y, m, d, n = tag[1:].split('.')
+          version = f'{y}-{m}-{d}.{n}'
+          main = open('src/Laptop-Helper-Toolkit.ps1', encoding='utf-8-sig').read()
+          if f"$Version = '{version}'" not in main:
+              raise SystemExit(f'Version in src is not {version}')
+          path = f'releases/{tag}.md'
+          notes = open(path, encoding='utf-8').read() if os.path.exists(path) else ''
+          notes = re.sub(r'^#+ ', '', notes, flags=re.M).replace('**', '').replace('`', '').strip()
+          readme = '\n'.join([
+              f'Laptop Helper Toolkit, версия {version}',
+              '',
+              'УСТАНОВКА И ОБНОВЛЕНИЕ',
+              '1. Если утилита уже запущена: меню значка -> «Закрыть утилиту».',
+              '2. Скопируйте папку «Laptop Helper Toolkit» из архива в C:\\Program Files.',
+              '   При обновлении согласитесь заменить файлы. Старую папку не удаляйте: вместе с ней',
+              '   пропадут settings.psd1 (настройки) и Logs (лог).',
+              '3. В папке C:\\Program Files\\Laptop Helper Toolkit дважды щёлкните «Install and Run.cmd»',
+              '   и подтвердите запрос прав администратора. В конце должно появиться «Готово»,',
+              '   окно закрывается по Enter.',
+              '',
+              'ИЗМЕНЕНИЯ В ЭТОЙ ВЕРСИИ',
+              notes, ''])
+          with zipfile.ZipFile('Laptop-Helper-Toolkit.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+              z.writestr('README.txt', readme.replace('\n', '\r\n').encode('utf-8-sig'), zipfile.ZIP_DEFLATED)
+              for folder, dirs, files in os.walk('src'):
+                  dirs.sort()
+                  for name in sorted(files):
+                      full = os.path.join(folder, name)
+                      z.write(full, 'Laptop Helper Toolkit/' + os.path.relpath(full, 'src'))
+              print('\n'.join(z.namelist()))
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" Laptop-Helper-Toolkit.zip --clobber --repo "$GITHUB_REPOSITORY"
