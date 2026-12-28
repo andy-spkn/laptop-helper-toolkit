@@ -9,7 +9,7 @@
 
 ![Laptop Helper Toolkit](docs/banner.png)
 
-*A Windows tray utility (PowerShell 5.1 + WinForms) for ASUS laptops with G-Helper installed (tested on the TUF Gaming A17): G-Helper power modes driven by Windows Energy Saver, Bluetooth turned off while the laptop sleeps (so it sleeps deeply), junk cleanup, one log with important Windows events, and a blocker for the Copilot app that Windows 11 Home keeps reinstalling. The UI is in Russian.*
+*A Windows tray utility (PowerShell 5.1 + WinForms) for ASUS laptops with G-Helper installed (tested on the TUF Gaming A17): G-Helper power modes and screen brightness switched automatically by power source and Windows Energy Saver, Bluetooth turned off while the laptop sleeps (so it sleeps deeply) and brought back when the adapter drops out, junk cleanup, one log with important Windows events, and automatic removal of the Copilot app that Windows 11 Home keeps reinstalling. The UI is in Russian.*
 
 > **Неофициальный проект.** Не связан с ASUSTeK Computer Inc. и не одобрен ею. ASUS, TUF и TUF Gaming — товарные знаки их владельцев; здесь они упоминаются только чтобы указать, на каком ноутбуке утилита проверена. G-Helper — отдельный независимый проект, утилита лишь нажимает его горячие клавиши.
 
@@ -17,9 +17,9 @@
 
 | Модуль | Что делает |
 |---|---|
-| **G-Helper Energy Saver** | Включили энергосбережение Windows — режим [G-Helper](https://github.com/seerge/g-helper) и яркость экрана понижаются на ступень. Отдельно для зарядки и батареи: по умолчанию Turbo 100% / Balanced 75% / Silent 50%. Работает по уведомлениям Windows, без опроса. |
-| **Bluetooth Sleep** | Встроенный Bluetooth не даёт ноутбуку глубоко уснуть, пока к нему подключены телефон или наушники. Модуль выключает Bluetooth, когда гаснет экран (ноутбук уходит в сон), и включает обратно при пробуждении. По умолчанию только на батарее; выключенный вручную Bluetooth не трогается. |
-| **Copilot Blocker** | Windows 11 Home сама ставит Copilot заново. Модуль проверяет это при входе и раз в N часов (в фоне ничего не висит) и удаляет приложение и его заготовку. |
+| **G-Helper Auto Mode** | Сам переключает режим [G-Helper](https://github.com/seerge/g-helper) и яркость экрана, когда меняется питание или включается энергосбережение Windows. Для каждого случая — свои значения, по умолчанию: зарядка — Turbo 100%, с энергосбережением — Balanced 75%; батарея — Balanced 75%, с энергосбережением — Silent 50%. Работает по уведомлениям Windows, без опроса. |
+| **Bluetooth Helper** | Встроенный Bluetooth не даёт ноутбуку глубоко уснуть, пока к нему подключены телефон или наушники. Модуль выключает Bluetooth, когда гаснет экран (ноутбук уходит в сон), и включает обратно при пробуждении. По умолчанию только на батарее; выключенный вручную Bluetooth не трогается. Если адаптер отвалился и не вернулся за минуту, модуль поднимает его без перезагрузки: сам или кнопкой «Поднять Bluetooth» в меню. |
+| **Copilot Auto Delete** | Windows 11 Home сама ставит Copilot заново. Модуль проверяет это при входе и раз в N часов (в фоне ничего не висит) и удаляет приложение и его заготовку. |
 | **Отчёты** | Один лог для всего: строки утилиты и модулей плюс важные события Windows — сбои и синие экраны, WHEA, сбросы видеодрайвера, ошибки диска, USB, Bluetooth и Wi-Fi (MediaTek MT7921), питание, сон и гибернация с их длительностью, обновления Windows и драйверов, падения программ. Повторы схлопываются в одну строку. |
 | **Очистка мусора** | `%TEMP%`, `C:\Windows\Temp`, распакованные установщики драйверов AMD/NVIDIA, кэш доставки обновлений, прошивки iPhone (.ipsw). Можно сначала посчитать, сколько освободится. Отдельно — `DISM /StartComponentCleanup`. |
 
@@ -31,9 +31,9 @@
 - Windows PowerShell 5.1: он встроен в Windows, ставить ничего не нужно.
 - Права администратора: утилита работает через Планировщик заданий с наивысшими правами.
 - Ноутбук ASUS.
-- Установленный и запущенный [G-Helper](https://github.com/seerge/g-helper) с горячими клавишами режимов по умолчанию (Ctrl+Shift+Alt+F16/F17/F18). Через него модуль Energy Saver переключает режимы.
+- Установленный и запущенный [G-Helper](https://github.com/seerge/g-helper) с горячими клавишами режимов по умолчанию (Ctrl+Shift+Alt+F16/F17/F18). Через него модуль Auto Mode переключает режимы.
 
-Проверено только на одном ноутбуке — TUF Gaming A17 FA706QM. На других ноутбуках ASUS, которые поддерживает G-Helper, всё должно работать так же. Модули «Отчёты», «Очистка», Bluetooth Sleep и Copilot Blocker от G-Helper не зависят и работают на любом компьютере с Windows.
+Проверено только на одном ноутбуке — TUF Gaming A17 FA706QM. На других ноутбуках ASUS, которые поддерживает G-Helper, всё должно работать так же. Модули «Отчёты», «Очистка», Bluetooth Helper и Copilot Auto Delete от G-Helper не зависят и работают на любом компьютере с Windows.
 
 ## Установка
 
@@ -49,13 +49,15 @@
    powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\Program Files\Laptop Helper Toolkit\Laptop-Helper-Toolkit.ps1' -Install
    ```
 4. У часов появится оранжевый значок с шестерёнкой. Если его не видно, нажмите `^` и перетащите значок на панель задач.
-5. В меню значка включите нужные модули: «G-Helper Energy Saver», «Bluetooth Sleep» и «Copilot Blocker» → «Установить и запустить». «Отчёты» и «Очистка мусора» работают сразу.
+5. В меню значка включите нужные модули: «G-Helper Auto Mode», «Bluetooth Helper» и «Copilot Auto Delete» → «Установить и запустить». «Отчёты» и «Очистка мусора» работают сразу.
 
 ## Обновление
 
 1. Меню значка → «Закрыть утилиту».
 2. Скачайте [архив последней версии](https://github.com/andy-spkn/laptop-helper-toolkit/releases/latest/download/Laptop-Helper-Toolkit.zip) и скопируйте папку `Laptop Helper Toolkit` из него в `C:\Program Files` с заменой файлов. Ваш `settings.psd1` и лог не затрутся: в архиве их нет.
 3. Дважды щёлкните `Install and Run.cmd`: он увидит новую версию и сам предложит установку (или выполните команду `-Install` из шага 3 установки).
+
+С версии 2026.12.28.13 три модуля называются иначе: G-Helper Energy Saver теперь **G-Helper Auto Mode**, Bluetooth Sleep — **Bluetooth Helper**, Copilot Blocker — **Copilot Auto Delete**. При обновлении их задачи и настройки переносятся сами.
 
 Если утилиту закрыли из меню, тот же `Install and Run.cmd` просто запускает её снова — без запроса прав, когда установка не нужна.
 
@@ -83,9 +85,9 @@
 src/
   Install and Run.cmd                        запуск двойным щелчком: установка, обновление или запуск
   Laptop-Helper-Toolkit.ps1                  значок, меню, окна, установка
-  GHelper-EnergySaver/GHelper-EnergySaver.ps1
-  Bluetooth-Sleep/Bluetooth-Sleep.ps1
-  Copilot-Blocker/Copilot-Blocker.ps1
+  GHelper-AutoMode/GHelper-AutoMode.ps1
+  Bluetooth-Helper/Bluetooth-Helper.ps1
+  Copilot-AutoDelete/Copilot-AutoDelete.ps1
   Reports/Reports.ps1
   Clean-Junk/Clean-Junk.ps1
   Common/Common.ps1                          общее для модулей: запись в лог и чтение настроек

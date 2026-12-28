@@ -1,4 +1,4 @@
-﻿# Reports.ps1 - version 2026-12-23.2
+﻿# Reports.ps1 - version 2026-12-28.13
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
@@ -31,7 +31,7 @@
 #
 # Module folder: C:\Program Files\Laptop Helper Toolkit\Reports - this file; its settings (what to
 # collect: section Reports of settings.psd1 in the main folder; changed from the menu of the utility: Отчёты -> Настройки...). In Logs of the main folder:
-#   Laptop-Helper-Toolkit.log  the log (the utility, Energy Saver and the cleanup append to it; this script
+#   Laptop-Helper-Toolkit.log  the log (the utility, Auto Mode and the cleanup append to it; this script
 #                           rewrites it in time order with the file locked, they wait meanwhile)
 #   Reports.state           up to when the events are in the log. The utility writes it when the log
 #                           is cleared, so the older events are not brought back
@@ -44,7 +44,7 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-23.2'
+$Version = '2026-12-28.13'
 $LogTag = 'Отчёты'
 # The log and the settings, the same for all modules: Common\Common.ps1 in the main folder. Without it,
 # or with one of another version (an update not copied whole), this module says so in the log and ends
@@ -522,6 +522,22 @@ function Get-BluetoothNow([DateTime]$Time) {
     } catch { '' }
 }
 
+# BTHUSB 16 in words (2026-12-27): the device by the address in the message, with its name in Windows if
+# it is paired ("BTHENUM\DEV_6C47601C047F\..." or BTHLE; its services have no DEV_ before the address)
+function Format-PairingError([string]$Message) {
+    $who = 'Устройство'
+    if ($Message -match '(?i)\b[0-9a-f]{2}(:[0-9a-f]{2}){5}\b') {
+        $address = $Matches[0]
+        $name = $null
+        try {
+            $all = @(Get-CimInstance Win32_PnPEntity -Filter "DeviceID LIKE 'BTH%DEV_$($address.Replace(':', '').ToUpper())%'" -ErrorAction Stop | Where-Object { $_.Name })
+            if ($all.Count) { $name = "$($all[0].Name)" }
+        } catch { }
+        $who += if ($name) { " $name ($address)" } else { " $address" }
+    }
+    "$who не прошло проверку подлинности (BTHUSB 16). Если повторяется, сопрягите его заново"
+}
+
 function Get-EventEntry($E, $S) {
     $p = "$($E.ProviderName)" -replace '^Microsoft-Windows-', ''
     $id = [int]$E.Id
@@ -564,6 +580,7 @@ function Get-EventEntry($E, $S) {
         }
     }
     if ($S.BtWifi) {
+        if ($p -eq 'BTHUSB' -and $bad -and $id -eq 16) { return @{ Tag = 'Bluetooth'; Text = Format-PairingError "$($E.Message)" } }
         if ($p -eq 'BTHUSB' -and $bad) {
             $text = "BTHUSB $id`: $(& $first)"
             return @{ Tag = 'Bluetooth'; Text = $text; Kind = $(if ($id -eq 17) { 'btcrash' }) }   # Join-BluetoothCrashes
@@ -666,36 +683,36 @@ function Get-Queries([DateTime]$Since, $S) {
 }
 
 # New memory dumps (blue screens: Minidump; driver resets: LiveKernelReports)
-function Get-DumpEntries([DateTime]$Since) {
+function Get-DumpEntries([DateTime]$Since, [DateTime]$UpTo = [DateTime]::MaxValue) {
     if (-not $env:SystemRoot) { return }   # never a search from the root of the disk
     $folders = @((Join-Path $env:SystemRoot 'Minidump'), (Join-Path $env:SystemRoot 'LiveKernelReports') | Where-Object { [IO.Directory]::Exists($_) })
     if (-not $folders.Count) { return }
     foreach ($f in @(Get-ChildItem -LiteralPath $folders -Recurse -File -Filter '*.dmp' -ErrorAction SilentlyContinue)) {
-        if ($f.LastWriteTime -lt $Since) { continue }
+        if ($f.LastWriteTime -lt $Since -or $f.LastWriteTime -ge $UpTo) { continue }
         $what = if ($f.FullName -match '(?i)\\LiveKernelReports\\') { 'Новый живой дамп (без перезагрузки)' } else { 'Новый дамп синего экрана' }
         [pscustomobject]@{ Time = $f.LastWriteTime; Tag = 'Сбой'; Text = "${what}: $($f.FullName) ($([Math]::Round($f.Length / 1MB, 1)) МБ)"; Once = $false; Key = $null; Kind = $null; Source = $null }
     }
 }
 
-# Entries since $Since, in time order: @{ Time; Tag; Text; Once; Key; Kind; Source }. An entry that
+# Entries since $Since (and before $UpTo), in time order: @{ Time; Tag; Text; Once; Key; Kind; Source }. An entry that
 # says its own time (a WER report: the time of the crash) stands there, unless that is before $Since:
 # then at the time of the event (2026-12-13: after a clearing of the log the crashes of 03.12 came
 # back above the line "Лог очищен"). Sleep and power lines are joined later, with the log
 # (Resolve-SleepRows, Add-PowerContext)
-function Get-NewEntries([DateTime]$Since, $S) {
+function Get-NewEntries([DateTime]$Since, $S, [DateTime]$UpTo = [DateTime]::MaxValue) {
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($q in Get-Queries $Since $S) {
         $events = @()
         try { $events = @(Get-WinEvent -LogName $q.Log -FilterXPath $q.XPath -ErrorAction SilentlyContinue) } catch { }   # no events, no such log
         foreach ($e in $events) {
-            if (-not $e) { continue }
+            if (-not $e -or $e.TimeCreated -ge $UpTo) { continue }   # not in the query: Windows limits how long that may be
             $entry = Get-EventEntry $e $S
             if (-not $entry) { continue }
             $time = if ($entry.Time -and $entry.Time -ge $Since) { $entry.Time } else { $e.TimeCreated }
             $rows.Add([pscustomobject]@{ Time = $time; Tag = $entry.Tag; Text = $entry.Text; Once = [bool]$entry.Once; Key = $entry.Key; Kind = $entry.Kind; Source = $entry.Source })
         }
     }
-    if ($S.Crashes) { foreach ($d in Get-DumpEntries $Since) { $rows.Add($d) } }
+    if ($S.Crashes) { foreach ($d in Get-DumpEntries $Since $UpTo) { $rows.Add($d) } }
     @(Join-BluetoothCrashes @($rows | Sort-Object Time))
 }
 
@@ -814,14 +831,22 @@ function Write-LogLines($Stream, [string[]]$Lines) {
     $Stream.Write($bytes, 0, $bytes.Length)
 }
 
-# Adds the events since the last time to the log. Returns @{ Added; Since; LogFile }
+# Adds the events since the last time to the log. Returns @{ Added; Since; LogFile }. The last
+# $JournalLag seconds are left for the next time: Windows may put an event into the journal a little
+# later than its time (25.12.2026: the laptop fell asleep in the second of a collection, its
+# Kernel-Power 506 was not there yet and, being before the time in Reports.state, was never read again)
+$JournalLag = 10
 function Update-ReportLog {
     $read = Read-ModuleSettings 'Reports' $DefaultSettings
     $S = $read.Values
     $now = Get-Date
+    $upTo = $now.AddSeconds(-$JournalLag)
+    $upTo = $upTo.AddTicks(-($upTo.Ticks % 10000))   # whole milliseconds, as the queries ask: no event twice
     $since = Read-State
     if (-not $since -or $since -gt $now) { $since = $now.AddDays(-[Math]::Max(1, [int]$S.FirstDays)) }
-    $rows = @(Get-NewEntries $since $S)   # reading the event logs takes time: before the log is locked
+    # collected or cleared a moment ago: nothing to read yet, the time in Reports.state stays
+    if ($since -ge $upTo) { return [pscustomobject]@{ Added = 0; Since = $since; LogFile = $LogFile } }
+    $rows = @(Get-NewEntries $since $S $upTo)   # reading the event logs takes time: before the log is locked
     $fs = Open-LogLocked
     if (-not $fs) { throw "лог занят другой программой больше 10 с: $LogFile" }
     try {
@@ -835,7 +860,7 @@ function Update-ReportLog {
         if ($new.Count -or $all.Count -ne $old.Count -or $fs.Length -eq 0) { Write-LogLines $fs $all }
     } finally { $fs.Dispose() }
     try { Add-Known @($script:NewKnown) } catch { }
-    Write-State $now
+    Write-State $upTo
     [pscustomobject]@{ Added = $new.Count; Since = $since; LogFile = $LogFile }
 }
 

@@ -1,25 +1,25 @@
-﻿# Copilot-Blocker.ps1 - version 2026-12-23.2
-# Module "Copilot Blocker" of Laptop Helper Toolkit: Windows 11 Home installs the Copilot app again by
+﻿# Copilot-AutoDelete.ps1 - version 2026-12-28.13
+# Module "Copilot Auto Delete" of Laptop Helper Toolkit (until 28.12.2026 "Copilot Blocker"): Windows 11 Home installs the Copilot app again by
 # itself after it was removed (05.12.2026). Home has no AppLocker and the policy "Remove Microsoft
 # Copilot app" removes it only once, so this script removes it every time it finds it. One check per
-# run, then it exits (no process in the background): the task "Copilot Blocker" runs it at logon and
+# run, then it exits (no process in the background): the task "Copilot Auto Delete" runs it at logon and
 # then every IntervalHours hours (4) while the computer is on - counted again from the next logon.
 #   - Microsoft.Copilot (and, if OfficeHub is on, "Microsoft 365 Copilot" = Microsoft.MicrosoftOfficeHub)
 #     is removed for all users;
 #   - if Provisioned is on, its provisioned package too (Windows installs it again from that copy for
 #     every user after big updates);
-#   - every removal or error is a line [Copilot Blocker] in the one log of the utility (the utility
+#   - every removal or error is a line [Copilot Auto Delete] in the one log of the utility (the utility
 #     shows a notification for it); every check ends with one line of its result, also when there was
 #     nothing to remove (at most a few lines a day).
 # The task (highest privileges, hidden) is installed from the menu of the utility, which also changes
 # its period when IntervalHours is saved. By hand (admin terminal):
-# powershell -NoProfile -ExecutionPolicy Bypass -File Copilot-Blocker.ps1. Settings: section CopilotBlocker
+# powershell -NoProfile -ExecutionPolicy Bypass -File Copilot-AutoDelete.ps1. Settings: section CopilotAutoDelete
 # of settings.psd1 in the main folder. Windows PowerShell 5.1.
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-23.2'
+$Version = '2026-12-28.13'
 
-$LogTag = 'Copilot Blocker'
+$LogTag = 'Copilot Auto Delete'
 # The log and the settings, the same for all modules: Common\Common.ps1 in the main folder. Without it,
 # or with one of another version (an update not copied whole), this module says so in the log and ends
 $CommonVersion = $null
@@ -32,7 +32,7 @@ if ($CommonVersion -ne $Version) {
     exit 1
 }
 
-# Defaults; section CopilotBlocker of settings.psd1 in the main folder overrides them
+# Defaults; section CopilotAutoDelete of settings.psd1 in the main folder overrides them
 $DefaultSettings = @{
     IntervalHours   = 4       # the period of the task (the utility sets it; not used by this script)
     OfficeHub       = $false  # also remove "Microsoft 365 Copilot" (Microsoft.MicrosoftOfficeHub)
@@ -94,11 +94,11 @@ if ($MyInvocation.InvocationName -eq '.') { return }   # dot-sourced (the tests)
 trap { Write-Log "ОШИБКА: $_"; exit 1 }
 
 # Only one copy: a manual run next to the task would remove the same packages twice
-$mutex = New-Object Threading.Mutex $false, 'Local\Copilot-Blocker'
+$mutex = New-Object Threading.Mutex $false, 'Local\Copilot-AutoDelete'
 try { $single = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $single = $true }
 if (-not $single) { exit 0 }
 
-$read = Read-ModuleSettings 'CopilotBlocker' $DefaultSettings
+$read = Read-ModuleSettings 'CopilotAutoDelete' $DefaultSettings
 if ($read.Note) { Write-Log $read.Note }
 $removed = Invoke-Check $read.Values
 Write-Log (Format-Result $removed $script:Errors $read.Values)

@@ -1,10 +1,10 @@
-﻿# Common.ps1 - version 2026-12-23.2
+﻿# Common.ps1 - version 2026-12-28.13
 # What the modules of Laptop Helper Toolkit share: where the one log is, writing to it, reading
 # settings.psd1. Each module loads this file at its start (". Common.ps1") and checks $CommonVersion:
 # all files of the utility have one version. Before loading it a module that uses Write-Log sets
 # $LogTag, its tag in the log. Nothing runs here by itself. Windows PowerShell 5.1.
 
-$CommonVersion = '2026-12-23.2'
+$CommonVersion = '2026-12-28.13'
 
 # The one log of the utility: Logs in its main folder (the folder above this file's); where that can
 # not be made, %LOCALAPPDATA%

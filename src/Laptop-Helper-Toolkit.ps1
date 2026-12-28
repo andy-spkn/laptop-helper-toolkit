@@ -1,38 +1,39 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-23.2
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-28.13
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
-#   - "G-Helper Energy Saver": state of its task (it runs at logon), its last line in the log, on/off,
+#   - "G-Helper Auto Mode": state of its task (it runs at logon), its last line in the log, on/off,
 #     start/restart, install (also turned off) or remove the task, its settings;
-#   - "Bluetooth Sleep": turns Bluetooth off when the screen goes off on battery (Modern Standby) and
-#     on again when it comes back: the built-in MT7921 keeps the laptop from sleeping deeply;
-#   - "Copilot Blocker": its task runs one check at logon and then every N hours (no process in the
+#   - "Bluetooth Helper": turns Bluetooth off when the screen goes off on battery (Modern Standby) and
+#     on again when it comes back: the built-in MT7921 keeps the laptop from sleeping deeply; brings
+#     Bluetooth back when the adapter drops out, by itself and with "Поднять Bluetooth" in the menu;
+#   - "Copilot Auto Delete": its task runs one check at logon and then every N hours (no process in the
 #     background); it removes the Copilot app that Windows 11 Home installs again by itself (a
 #     notification when it did); "Проверить сейчас", the time of the last check, on/off, its settings
 #     (saving the period re-registers the task);
 #   - "Отчёты": ONE log for everything, in time order - the lines of this utility ([Утилита]), of
-#     Energy Saver ([Energy Saver]), of the cleanup ([Очистка]) and the events of Windows that the module
+#     Auto Mode ([Auto Mode]), of the cleanup ([Очистка]) and the events of Windows that the module
 #     Reports adds (crashes, blue screens, hardware, Bluetooth and Wi-Fi, power, program crashes);
 #     opened in a window with "Обновить", "Очистить лог" and Notepad; "Очистить лог..." in the menu
 #     too. The events are added when the log is opened and once an hour. No module has a log of its own;
 #   - "Очистка мусора": Clean-Junk (what to clean is in its settings), a preview of what it would
 #     free, DISM component cleanup, the Windows Disk Cleanup;
-#   - a warning (red dot on the icon and a notification) when Energy Saver is enabled but has not been
+#   - a warning (red dot on the icon and a notification) when Auto Mode is enabled but has not been
 #     running for 1.5 min;
 #   - "Об утилите": the version (one for the whole utility), folders, the modules with a "?" each
 #     that tells what the module does;
 #   - Настройки утилиты: light or dark theme, "Запускать вместе с Windows" (the logon trigger of the
 #     task "Laptop Helper Toolkit").
-# Menu icons: glyphs of the Windows icon font, colored by state for Energy Saver. Menu and buttons in
+# Menu icons: glyphs of the Windows icon font, colored by state for Auto Mode. Menu and buttons in
 # the style of Windows 11 (rounded corners, rounded highlight). No tooltips on the items: on Windows
 # they showed up behind the menu.
 #
 # Layout, C:\Program Files\Laptop Helper Toolkit (only admins can change files there; the utility and
-# Energy Saver run with admin rights):
+# Auto Mode run with admin rights):
 #   Laptop-Helper-Toolkit.ps1, settings.psd1 (all settings: a section for the utility and one for every
 #     module, 2026-12-17), Logs\Laptop-Helper-Toolkit.log (the one log), Logs\Reports.state (up to when
 #     the events of Windows are in it)
-#   <module>\<module>.ps1 for every module: GHelper-EnergySaver, Bluetooth-Sleep, Clean-Junk,
-#   Reports, Copilot-Blocker.
+#   <module>\<module>.ps1 for every module: GHelper-AutoMode, Bluetooth-Helper, Clean-Junk,
+#   Reports, Copilot-AutoDelete.
 #   Settings are changed in settings.psd1: only the value is replaced (found by the PowerShell parser:
 #   comments and the rest stay), the result must parse and hold exactly the new values, the previous
 #   file stays as .bak; a running script is restarted to take them. A script reads its section of
@@ -42,7 +43,7 @@
 #               tasks of the modules to their files (on/off kept, started again if they ran),
 #               registers "Laptop Helper Toolkit" (at logon, highest privileges, through conhost so that no
 #               window shows) and starts it. Run it again after every update.
-#   -Uninstall  stops the utility and removes its task (Energy Saver's task stays: the menu removes it).
+#   -Uninstall  stops the utility and removes its task (Auto Mode's task stays: the menu removes it).
 #   -Launch     what "Install and Run.cmd" in this folder runs (a double click, 2026-12-19): not
 #               installed, moved or updated (no "Установлена версия <this>" in the log) -> asks for
 #               admin rights (UAC) and runs -Install -Pause in a window of its own; otherwise starts
@@ -52,7 +53,7 @@
 param([switch]$Install, [switch]$Uninstall, [switch]$Launch, [switch]$Pause)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-23.2'
+$Version = '2026-12-28.13'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -63,11 +64,11 @@ $TrayTask = 'Laptop Helper Toolkit'
 # Modules: Id -> folder (and script name without .ps1). A module folder holds its script; its settings
 # are a section of settings.psd1 in this folder
 $Modules = [ordered]@{
-    EnergySaver = 'GHelper-EnergySaver'
-    BluetoothSleep = 'Bluetooth-Sleep'
+    AutoMode = 'GHelper-AutoMode'
+    BluetoothHelper = 'Bluetooth-Helper'
     Cleanup     = 'Clean-Junk'
     Reports     = 'Reports'
-    CopilotBlocker = 'Copilot-Blocker'
+    CopilotAutoDelete = 'Copilot-AutoDelete'
 }
 $CommonFile = Join-Path (Join-Path $Dir 'Common') 'Common.ps1'   # what the modules share; none of them starts without it
 function Get-ModuleDir([string]$Id) { Join-Path $Dir $Modules[$Id] }
@@ -84,13 +85,14 @@ $LogTag = 'Утилита'
 
 # The scripts with a task at logon: menu name, task, module, its tag in the one log, run level for a new task
 $Scripts = @(
-    @{ Id = 'EnergySaver'; Name = 'G-Helper Energy Saver'; Short = 'G-Helper Energy Saver'; Task = 'GHelper EnergySaver'
-       File = 'GHelper-EnergySaver.ps1'; LogTag = 'Energy Saver'; RunLevel = 'Highest' }
-    @{ Id = 'BluetoothSleep'; Name = 'Bluetooth Sleep'; Short = 'Bluetooth Sleep'; Task = 'Bluetooth Sleep'
-       File = 'Bluetooth-Sleep.ps1'; LogTag = 'Bluetooth Sleep'; RunLevel = 'Highest' }
+    @{ Id = 'AutoMode'; Name = 'G-Helper Auto Mode'; Short = 'G-Helper Auto Mode'; Task = 'GHelper Auto Mode'
+       File = 'GHelper-AutoMode.ps1'; LogTag = 'Auto Mode'; RunLevel = 'Highest' }
+    @{ Id = 'BluetoothHelper'; Name = 'Bluetooth Helper'; Short = 'Bluetooth Helper'; Task = 'Bluetooth Helper'
+       File = 'Bluetooth-Helper.ps1'; LogTag = 'Bluetooth Helper'; RunLevel = 'Highest'
+       Exclude = ' -Restore\b' }   # "Поднять Bluetooth": the same file run once, not the module at work
     # Periodic: runs one check and exits; its task repeats every Hours (the setting HoursPath) from logon
-    @{ Id = 'CopilotBlocker'; Name = 'Copilot Blocker'; Short = 'Copilot Blocker'; Task = 'Copilot Blocker'
-       File = 'Copilot-Blocker.ps1'; LogTag = 'Copilot Blocker'; RunLevel = 'Highest'; Periodic = $true; HoursPath = 'IntervalHours'; DefaultHours = 4 }
+    @{ Id = 'CopilotAutoDelete'; Name = 'Copilot Auto Delete'; Short = 'Copilot Auto Delete'; Task = 'Copilot Auto Delete'
+       File = 'Copilot-AutoDelete.ps1'; LogTag = 'Copilot Auto Delete'; RunLevel = 'Highest'; Periodic = $true; HoursPath = 'IntervalHours'; DefaultHours = 4 }
 )
 
 # Settings that can be changed, in settings.psd1 of this folder. Path: keys from the section of the
@@ -98,7 +100,7 @@ $Scripts = @(
 # Header: a caption line in the settings window. Special: not in a file
 $ModeChoices = @('Turbo', 'Balanced', 'Silent')
 $SettingDefs = @{
-    EnergySaver = @(
+    AutoMode = @(
         @{ Label = 'Зарядка, энергосбережение выкл.: режим'; Path = 'Modes', 'AC', '$false'; Index = 0; Type = 'choice'; Choices = $ModeChoices }
         @{ Label = 'Зарядка, энергосбережение выкл.: яркость, %'; Path = 'Modes', 'AC', '$false'; Index = 1; Type = 'int'; Min = 0; Max = 100 }
         @{ Label = 'Зарядка, энергосбережение вкл.: режим'; Path = 'Modes', 'AC', '$true'; Index = 0; Type = 'choice'; Choices = $ModeChoices }
@@ -136,11 +138,17 @@ $SettingDefs = @{
         @{ Label = 'Падения программ'; Path = 'AppCrashes'; Type = 'bool'; Help = 'Программы, которые упали или зависли и были закрыты Windows.' }
         @{ Label = 'Обновления'; Path = 'Updates'; Type = 'bool'; Help = 'Установленные обновления Windows и драйверов и ошибки их установки. Приложения из Store и базы Microsoft Defender не записываются.' }
     )
-    BluetoothSleep = @(
-        @{ Label = 'Только на батарее'; Path = 'OnlyOnBattery'; Type = 'bool'
-           Help = 'На зарядке Bluetooth не трогается. Если выключить, Bluetooth будет выключаться при каждом погасании экрана.' }
+    BluetoothHelper = @(
+        @{ Header = 'Во время сна' }
+        @{ Label = 'Выключать только на батарее'; Path = 'OnlyOnBattery'; Type = 'bool'
+           Help = 'На зарядке Bluetooth во сне не выключается. Если снять галочку, Bluetooth будет выключаться при каждом погасании экрана.' }
+        @{ Header = 'Если Bluetooth отвалился' }
+        @{ Label = 'Поднимать автоматически'; Path = 'AutoRestore'; Type = 'bool'
+           Help = 'Адаптер пропал и не вернулся сам за минуту - модуль перезапустит зависший USB-порт. Если снять галочку, будет только уведомление, а поднять Bluetooth можно из меню.' }
+        @{ Label = 'Автопопыток подряд'; Path = 'RestoreTries'; Type = 'int'; Min = 1; Max = 5
+           Help = 'Каждая длится до 30 с. Если не помогла ни одна, модуль предложит перезагрузить ноутбук.' }
     )
-    CopilotBlocker = @(
+    CopilotAutoDelete = @(
         @{ Label = 'Проверять раз в, ч'; Path = 'IntervalHours'; Type = 'int'; Min = 1; Max = 168
            Help = 'Первая проверка - при входе в Windows, дальше через каждые столько часов, пока компьютер включён. После выключения отсчёт начинается заново.' }
         @{ Label = 'Удалять заготовку Copilot'; Path = 'Provisioned'; Type = 'bool'
@@ -156,7 +164,7 @@ $SettingDefs = @{
 
 # All settings in one file, settings.psd1 of this folder (2026-12-17; before, every module had its own
 # in its folder): a section per module. The keys of a definition's Path are inside its section
-$SettingSections = @{ Tray = 'Utility'; EnergySaver = 'EnergySaver'; BluetoothSleep = 'BluetoothSleep'; Cleanup = 'Cleanup'; Reports = 'Reports'; CopilotBlocker = 'CopilotBlocker' }
+$SettingSections = @{ Tray = 'Utility'; AutoMode = 'AutoMode'; BluetoothHelper = 'BluetoothHelper'; Cleanup = 'Cleanup'; Reports = 'Reports'; CopilotAutoDelete = 'CopilotAutoDelete' }
 foreach ($id in @($SettingDefs.Keys)) {
     foreach ($d in @($SettingDefs[$id])) { if ($d.ContainsKey('Path')) { $d.Path = @($SettingSections[$id]) + @($d.Path) } }
 }
@@ -171,8 +179,8 @@ $SettingsTemplate = @'
         Theme = 'светлая'   # тема меню и окон: 'светлая' или 'тёмная'
     }
 
-    # G-Helper Energy Saver -> Настройки...
-    EnergySaver = @{
+    # G-Helper Auto Mode -> Настройки...
+    AutoMode = @{
         # Питание -> энергосбережение ($false - выключено, $true - включено) -> режим G-Helper
         # ('Turbo', 'Balanced' или 'Silent') и яркость встроенного экрана, %
         Modes = @{
@@ -181,9 +189,11 @@ $SettingsTemplate = @'
         }
     }
 
-    # Bluetooth Sleep -> Настройки...
-    BluetoothSleep = @{
+    # Bluetooth Helper -> Настройки...
+    BluetoothHelper = @{
         OnlyOnBattery = $true   # выключать Bluetooth на время сна только на батарее
+        AutoRestore   = $true   # поднимать Bluetooth, если адаптер пропал и не вернулся за минуту
+        RestoreTries  = 1       # сколько автопопыток подряд (1-5)
     }
 
     # Очистка мусора -> Настройки...
@@ -210,8 +220,8 @@ $SettingsTemplate = @'
         Updates    = $true   # обновления Windows и драйверов: установленные и с ошибкой
     }
 
-    # Copilot Blocker -> Настройки...
-    CopilotBlocker = @{
+    # Copilot Auto Delete -> Настройки...
+    CopilotAutoDelete = @{
         IntervalHours = 4       # проверка при входе в Windows и дальше раз во столько часов
         Provisioned   = $true   # удалять и заготовку, из которой Windows ставит Copilot заново
         OfficeHub     = $false  # удалять и Microsoft 365 Copilot (Microsoft.MicrosoftOfficeHub)
@@ -220,11 +230,11 @@ $SettingsTemplate = @'
 '@
 # Help of a settings window (its "?" button at the bottom); a row's own help is Help in its definition
 $SettingNotes = @{
-    EnergySaver = 'Режим G-Helper и яркость экрана для каждого сочетания питания и энергосбережения. После сохранения скрипт перезапускается и сразу ставит нужные; дальше - при каждой смене питания или энергосбережения.'
-    BluetoothSleep = 'Когда гаснет экран (ноутбук уходит в сон), Bluetooth выключается, а когда экран включается - включается обратно. Только если он был включён: выключенный вами не трогается. Пока экран погашен, Bluetooth-наушники и мышь не работают.'
+    AutoMode = 'Режим G-Helper и яркость экрана для каждого сочетания питания и энергосбережения. После сохранения скрипт перезапускается и сразу ставит нужные; дальше - при каждой смене питания или энергосбережения.'
+    BluetoothHelper = 'Когда гаснет экран (ноутбук уходит в сон), Bluetooth выключается, а когда экран включается - включается обратно. Только если он был включён: выключенный вами не трогается. Пока экран погашен, Bluetooth-наушники и мышь не работают. Если адаптер отвалился, модуль может поднять его сам, без перезагрузки; вручную - «Поднять Bluetooth» в меню.'
     Cleanup = 'Загрузки, пакеты драйверов и резервная копия iPhone не удаляются никогда. Файлы, открытые в программах, пропускаются.'
     Reports = 'События Windows добавляются в лог при его открытии и раз в час. Изменения действуют со следующего сбора; то, что уже в логе, остаётся.'
-    CopilotBlocker = 'Windows 11 Home сама ставит Copilot заново после удаления. Модуль проверяет это при входе в Windows и раз в несколько часов (в фоне ничего не работает) и удаляет его; каждое удаление - запись в логе и уведомление.'
+    CopilotAutoDelete = 'Windows 11 Home сама ставит Copilot заново после удаления. Модуль проверяет это при входе в Windows и раз в несколько часов (в фоне ничего не работает) и удаляет его; каждое удаление - запись в логе и уведомление.'
     Tray = ''
 }
 $StateText = @{ running = 'работает'; stopped = 'не запущен'; disabled = 'выключен'; missing = 'не установлен'; idle = 'включён' }   # idle: a periodic one between its checks
@@ -237,7 +247,7 @@ function Write-TrayLog([string]$Text) {
     [void](Add-LogLine $line 10)   # a failed log write must not break the menu
 }
 
-# Appends a line to the one log. Energy Saver and the cleanup append to it from their own processes,
+# Appends a line to the one log. Auto Mode and the cleanup append to it from their own processes,
 # and Reports rewrites it with the file locked: a busy file is tried again ($Tries times, 50 ms apart)
 function Add-LogLine([string]$Line, [int]$Tries = 20) {
     $bytes = [Text.Encoding]::UTF8.GetBytes("$Line`r`n")
@@ -553,11 +563,11 @@ function Get-FileVersion([string]$Path) {
 
 # What every module does, for its "?" in "Об утилите"
 $ModuleInfo = [ordered]@{
-    EnergySaver = @{ Name = 'G-Helper Energy Saver'; Help = 'Когда включается энергосбережение Windows или меняется питание (зарядка или батарея), переключает режим G-Helper и яркость экрана на ступень ниже или выше. Работает в фоне своей задачей Планировщика, включается и настраивается из меню.' }
-    BluetoothSleep = @{ Name = 'Bluetooth Sleep'; Help = 'Встроенный Bluetooth не даёт ноутбуку глубоко уснуть и тратит батарею во сне, пока к нему подключены телефон или наушники. Модуль выключает Bluetooth, когда гаснет экран, и включает обратно, когда экран включается. По умолчанию только на батарее. Если Bluetooth пропал (сбой адаптера) и не вернулся за минуту, показывает уведомление.' }
+    AutoMode = @{ Name = 'G-Helper Auto Mode'; Help = 'Сам переключает режим G-Helper и яркость экрана, когда меняется питание (зарядка или батарея) или включается энергосбережение Windows. Что ставить в каждом случае, выбирается в настройках. Работает в фоне своей задачей Планировщика, включается и настраивается из меню.' }
+    BluetoothHelper = @{ Name = 'Bluetooth Helper'; Help = 'Встроенный Bluetooth не даёт ноутбуку глубоко уснуть и тратит батарею во сне, пока к нему подключены телефон или наушники. Модуль выключает Bluetooth, когда гаснет экран, и включает обратно, когда экран включается. По умолчанию только на батарее. Если Bluetooth пропал (сбой адаптера) и не вернулся за минуту, поднимает его без перезагрузки; то же вручную - «Поднять Bluetooth» в меню.' }
     Cleanup     = @{ Name = 'Очистка мусора'; Help = 'Удаляет временные файлы Windows, распакованные установщики драйверов AMD и NVIDIA, кэш оптимизации доставки и другое — что именно, выбирается в настройках. Запускается из меню; там же можно посчитать, сколько места освободится.' }
     Reports     = @{ Name = 'Отчёты'; Help = 'Собирает в общий лог утилиты важные события Windows: сбои и синие экраны, ошибки железа, диска, USB, Bluetooth и Wi-Fi, сон, гибернацию и питание, обновления Windows и драйверов, падения программ. Добавляет их раз в час и при открытии лога.' }
-    CopilotBlocker = @{ Name = 'Copilot Blocker'; Help = 'Удаляет приложение Copilot, которое Windows ставит заново сама. Проверяет при входе в Windows и затем каждые несколько часов (период — в настройках); если что-то удалило, показывает уведомление.' }
+    CopilotAutoDelete = @{ Name = 'Copilot Auto Delete'; Help = 'Удаляет приложение Copilot, которое Windows ставит заново сама. Проверяет при входе в Windows и затем каждые несколько часов (период — в настройках); если что-то удалило, показывает уведомление.' }
 }
 
 # What is wrong with Common\Common.ps1 (missing, of another version than the utility), '' if nothing
@@ -914,7 +924,7 @@ function Remove-Script($S) {
     Unregister-ScheduledTask -TaskName $S.Task -Confirm:$false
 }
 
-# The last line of the one log with this tag ("[Energy Saver]"), from its last 256 KB; $null if none
+# The last line of the one log with this tag ("[Auto Mode]"), from its last 256 KB; $null if none
 # The end of the log as lines. Build-Menu reads it once per build (2026-12-09: each module read and
 # split up to 256 KB of the log on its own, the menu got slower as the log grew, up to 831 ms)
 function Get-LogTailLines {
@@ -1151,6 +1161,62 @@ function Update-ScriptTasks($Running) {
     }
 }
 
+# Modules renamed on 28.12.2026. The old task would go on running the old script beside the new one:
+# removed, the new one registered and on or off as the old one was; the section of settings.psd1 renamed
+# with its values; the old script removed. Nothing old - nothing done
+$RenamedModules = @(
+    @{ Name = 'G-Helper Energy Saver'; Task = 'GHelper EnergySaver'; Dir = 'GHelper-EnergySaver'; Id = 'EnergySaver'; NewId = 'AutoMode' }
+    @{ Name = 'Bluetooth Sleep'; Task = 'Bluetooth Sleep'; Dir = 'Bluetooth-Sleep'; Id = 'BluetoothSleep'; NewId = 'BluetoothHelper' }
+    @{ Name = 'Copilot Blocker'; Task = 'Copilot Blocker'; Dir = 'Copilot-Blocker'; Id = 'CopilotBlocker'; NewId = 'CopilotAutoDelete' }
+)
+
+# The sections of all of them first, then what is missing: else a new section with the defaults would come
+# before the old one gets its name
+function Rename-SettingSections {
+    $file = Read-ScriptFile $TraySettingsFile
+    $text = $file.Text
+    foreach ($m in $RenamedModules) {
+        if ($text -notmatch "(?m)^\s*$($m.Id)\s*=" -or $text -match "(?m)^\s*$($m.NewId)\s*=") { continue }
+        $text = $text -replace "(?m)^(\s*)$($m.Id)(\s*=)", "`$1$($m.NewId)`$2" -replace "(?m)^(\s*#.*)$([regex]::Escape($m.Name))", "`$1$((Find-Script $m.NewId).Name)"
+    }
+    if ($text -ceq $file.Text -or (Get-ScriptAst $text).Errors.Count) { return }
+    Save-ScriptFile $TraySettingsFile $text $file.Encoding
+    [void]@(Add-MissingSettings $TraySettingsFile $SettingsTemplate)
+}
+
+function Move-RenamedModules {
+    try { Rename-SettingSections } catch { Write-Host "  настройки переименованных модулей не перенесены: $_" -ForegroundColor Yellow }
+    foreach ($m in $RenamedModules) {
+        $oldDir = Join-Path $Dir $m.Dir
+        $oldFile = Join-Path $oldDir "$($m.Dir).ps1"
+        $new = Find-Script $m.NewId
+        $task = Get-ScheduledTask -TaskName $m.Task -TaskPath '\' -ErrorAction SilentlyContinue
+        if ($task) {
+            $off = "$($task.State)" -eq 'Disabled'
+            Stop-ScheduledTask -TaskName $m.Task -ErrorAction SilentlyContinue
+            $ids = @(Select-ScriptProcesses @{ File = "$($m.Dir).ps1" } (Get-PowerShellProcesses) (Get-ShortName $oldFile) | ForEach-Object { [int]$_.ProcessId })
+            foreach ($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+            if ($ids.Count) { Wait-Process -Id $ids -Timeout 5 -ErrorAction SilentlyContinue }
+            Unregister-ScheduledTask -TaskName $m.Task -TaskPath '\' -Confirm:$false
+        }
+        try {   # .state: Bluetooth turned off by the old one at this moment, the new one turns it on
+            $state = Join-Path $LogDir "$($m.Id).state"
+            if ([IO.File]::Exists($state)) { Move-Item -LiteralPath $state -Destination (Join-Path $LogDir "$($m.NewId).state") -Force }
+            [IO.File]::Delete((Join-Path $LogDir "$($m.Id).running"))
+        } catch { }
+        if ([IO.File]::Exists($oldFile)) {
+            try {
+                Remove-Item -LiteralPath $oldFile -Force
+                if (-not @(Get-ChildItem -LiteralPath $oldDir -Force).Count) { Remove-Item -LiteralPath $oldDir -Force }
+            } catch { Write-Host "  папку $oldDir можно удалить: модуль теперь в $($Modules[$m.NewId])" -ForegroundColor Yellow }
+        }
+        if (-not $task) { continue }
+        if (-not (Get-ScheduledTask -TaskName $new.Task -TaskPath '\' -ErrorAction SilentlyContinue)) { Install-Script $new -Disabled:$off }
+        Write-Host "  $($m.Name) теперь называется $($new.Name): задача и настройки перенесены$(if ($off) { ' (выключен, как и был)' })"
+        Write-TrayLog "$($m.Name) теперь называется $($new.Name): задача и настройки перенесены"
+    }
+}
+
 function Install-Tray {
     if (-not (Test-Elevated)) { throw 'нужны права администратора: откройте «Терминал (Администратор)» и выполните команду там' }
     Write-Host "Установка $AppName $Version в $Dir"
@@ -1174,6 +1240,7 @@ function Install-Tray {
     if ($old.Count) { Write-Host "  старые файлы настроек (утилита их больше не читает, можно удалить): $($old -join ', ')" -ForegroundColor Yellow }
     [void](New-Item -ItemType Directory -Force -Path $LogDir)
     Update-ScriptTasks $running
+    Move-RenamedModules
     $stray = @(Get-StrayFiles)
     if ($stray.Count) { Write-Host "  лишние файлы скриптов (можно удалить): $($stray -join ', ')" -ForegroundColor Yellow }
     Write-TrayLog "Установлена версия $Version"
@@ -1325,7 +1392,7 @@ function Uninstall-Tray {
         Write-Host "  задача «$TrayTask» удалена"
     }
     Write-TrayLog 'Утилита удалена (-Uninstall)'
-    Write-Host "Утилита удалена, файлы остались в $Dir. Задача «$((Find-Script 'EnergySaver').Task)» не тронута: её удаляют из меню, пока утилита установлена."
+    Write-Host "Утилита удалена, файлы остались в $Dir. Задача «$((Find-Script 'AutoMode').Task)» не тронута: её удаляют из меню, пока утилита установлена."
 }
 
 # ---------- small helpers for the menu ----------
@@ -2077,7 +2144,7 @@ function Show-Dialog([string]$Title, [string]$Text, [string]$Kind = 'Information
     if ($YesNo) { $specs = @('Нет', 'No'), @('Да', 'Yes') }
     foreach ($spec in $specs) {
         $b = New-Button
-        $b.Text = $spec[0]; $b.MinimumSize = New-Object System.Drawing.Size 88, 28; $b.AutoSize = $true
+        $b.Text = $spec[0]; $b.MinimumSize = New-Object System.Drawing.Size 88, 30; $b.AutoSize = $true
         $b.DialogResult = [System.Windows.Forms.DialogResult]::($spec[1])
         $buttons.Controls.Add($b)
         if ($spec[1] -in 'OK', 'Yes') { $f.AcceptButton = $b }
@@ -2087,9 +2154,9 @@ function Show-Dialog([string]$Title, [string]$Text, [string]$Kind = 'Information
         $rev = @($Extra); [array]::Reverse($rev)
         foreach ($x in $rev) {
             $b = New-Button
-            $b.Text = $x.Text; $b.MinimumSize = New-Object System.Drawing.Size 88, 28; $b.AutoSize = $true
+            $b.Text = $x.Text; $b.MinimumSize = New-Object System.Drawing.Size 88, 30; $b.AutoSize = $true
             if ($x.Glyph) {   # the same folder icon as in the menu, at the menu's icon size
-                try { $b.Image = New-GlyphBitmap $x.Glyph (Get-IconColor $null) ([Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)) } catch { }
+                try { $b.Image = New-GlyphBitmap $x.Glyph (Get-IconColor $null) (Get-ButtonIconSize) } catch { }
             }
             $b.Tag = $x.Action
             if ($x.ContainsKey('Enabled')) { $b.Enabled = [bool]$x.Enabled }
@@ -2220,14 +2287,16 @@ function Set-MenuTheme {
     [LaptopHelper.ModernButton]::Dark = (Test-Dark)
     $scale = [Math]::Max(1.0, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width / 16.0)
     $edge = [int][Math]::Round(4 * $scale)
-    $itemPad = [int][Math]::Round(5 * $scale)   # space above and below each item (3 looked cramped, 05.12.2026)
+    $itemPad = [int][Math]::Round(4 * $scale)   # space above and below each item (3 looked cramped 05.12.2026, 5 too loose 28.12.2026)
+    $iconPad = [int][Math]::Round(2 * $scale)   # an icon is taller than the text: less space, the same height of the item
     $drops = @($Menu)
     $stack = New-Object System.Collections.Stack
     foreach ($i in $Menu.Items) { $stack.Push($i) }
     while ($stack.Count) {
         $item = $stack.Pop()
         if ($item -isnot [System.Windows.Forms.ToolStripMenuItem]) { continue }
-        $item.Padding = [System.Windows.Forms.Padding]::new(0, $itemPad, 0, $itemPad)
+        $pad = if ($item.Image) { $iconPad } else { $itemPad }
+        $item.Padding = [System.Windows.Forms.Padding]::new(0, $pad, 0, $pad)
         if ($item.DropDownItems.Count) { $drops += $item.DropDown; foreach ($i in $item.DropDownItems) { $stack.Push($i) } }
     }
     foreach ($d in $drops) {
@@ -2320,7 +2389,7 @@ function New-ModuleInfoButton([string]$Name, [string]$Text) {
     $b.Text = 'О модуле'
     $b.AutoSize = $true
     $b.TabStop = $false
-    try { $b.Image = Get-CachedIcon 0xE946 (Get-IconColor $null) ([Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)) } catch { }
+    try { $b.Image = Get-CachedIcon 0xE946 (Get-IconColor $null) (Get-ButtonIconSize) } catch { }
     $b.Tag = @{ Title = "О модуле: $Name"; Text = $Text }
     $b.add_Click({ $h = $this.Tag; [void](Show-Dialog $h.Title $h.Text 'Information') })
     $b.Anchor = [System.Windows.Forms.AnchorStyles]::Left
@@ -2348,9 +2417,8 @@ function Show-Settings([string]$Title, [string]$Path, $Defs, [string]$Note) {
     $vi = 0
     foreach ($d in @($Defs)) {
         if ($d.ContainsKey('Header')) {
-            $h = New-Object System.Windows.Forms.Label
-            $h.Text = $d.Header; $h.AutoSize = $true
-            $h.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+            # a TextBlock as the labels below: a Label draws its text a few pixels to the right (28.12.2026)
+            $h = New-TextBlock $d.Header 330 (New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)) $false
             $h.Margin = New-Object System.Windows.Forms.Padding 3, 10, 3, 4
             $grid.Controls.Add($h, 0, $row); $grid.SetColumnSpan($h, 3); $row++
             continue
@@ -2448,11 +2516,11 @@ function Get-RunningVersion($S, $Processes) {
 }
 
 # A script running from a file older than the one now in its folder (2026-12-13: after the update of
-# 10.12 Energy Saver kept the old code until the next restart of Windows) is restarted, and that goes
+# 10.12 Auto Mode kept the old code until the next restart of Windows) is restarted, and that goes
 # into the log. The version it runs is in Logs\<Id>.running ("<pid> <version>", written by the module at
 # its start, since 2026-12-22.1). Not there or of another process: a copy older than that - its version,
 # if known, is the last "Запущен (версия X)" in the log. (Before, with the log cleared, the time of the
-# file decided, and the time in a zip could be hours off: Bluetooth Sleep might stay old.) Periodic scripts start anew for every check: not them
+# file decided, and the time in a zip could be hours off: Bluetooth Helper might stay old.) Periodic scripts start anew for every check: not them
 function Update-OutdatedScripts {
     $tail = $null
     foreach ($s in $Scripts) {
@@ -2562,9 +2630,13 @@ function Update-ReportWindow($Box, $Note) {
 
 function Get-ReportText { (@(Read-LogTail $LogFile $ReportShownLines) -join "`r`n") }
 
+# The caret goes to the start of the last line, not to its end: the window scrolls to the caret sideways
+# too, and with a long last line opened at its right end (26.12.2026)
+function Get-LastLineStart([string]$Text) { $Text.LastIndexOf("`n") + 1 }
+
 function Set-ReportBox($Box) {
     $Box.Text = Get-ReportText
-    $Box.SelectionStart = $Box.TextLength
+    $Box.SelectionStart = Get-LastLineStart $Box.Text
     $Box.ScrollToCaret()
 }
 
@@ -2596,7 +2668,7 @@ function Show-ReportLog {
         $b = New-Button
         $b.Text = $s.Text; $b.AutoSize = $true; $b.MinimumSize = New-Object System.Drawing.Size 120, 30; $b.Tag = $ui
         # icons like on the buttons of «Об утилите» and in the menu (Refresh, Delete, Edit, FolderOpen; 2026-12-09.4)
-        try { $b.Image = Get-CachedIcon $s.Glyph (Get-IconColor $null) ([Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)) } catch { }
+        try { $b.Image = Get-CachedIcon $s.Glyph (Get-IconColor $null) (Get-ButtonIconSize) } catch { }
         $b.add_Click($s.Click)
         $bar.Controls.Add($b)
     }
@@ -2635,31 +2707,68 @@ function Invoke-ClearLog {
 # Every minute: an enabled script that has not been running for 1.5 min turns the icon red
 $StoppedSince = @{}
 $LastProblems = ''
-# A notification when Copilot Blocker removed Copilot since the last look (its last line in the log)
+# A notification when Copilot Auto Delete removed Copilot since the last look (its last line in the log)
 function Update-CopilotNote {
-    $last = Get-LastTagged 'Copilot Blocker'
+    $last = Get-LastTagged 'Copilot Auto Delete'
     if ($null -eq $script:CopilotSeen) { $script:CopilotSeen = "$last"; return }   # what was there at start: no notification
     if ("$last" -eq $script:CopilotSeen) { return }
     $script:CopilotSeen = "$last"
-    if ("$last" -match '\] Удал[её]н[аы]? ') { Show-Note 'Copilot Blocker' 'Windows снова установила Copilot - он удалён.' }
-    elseif ("$last" -match '\] ОШИБКА') { Show-Note 'Copilot Blocker' 'Не удалось удалить Copilot: подробности в логе.' 'Warning' }
+    if ("$last" -match '\] Удал[её]н[аы]? ') { Show-Note 'Copilot Auto Delete' 'Windows снова установила Copilot - он удалён.' }
+    elseif ("$last" -match '\] ОШИБКА') { Show-Note 'Copilot Auto Delete' 'Не удалось удалить Copilot: подробности в логе.' 'Warning' }
 }
 
-# A notification when Bluetooth Sleep saw the Bluetooth adapter gone for a minute (2026-12-21: after a
+# "Поднять Bluetooth": Bluetooth-Helper.ps1 -Restore in a hidden process of its own (up to 40 s); it writes
+# what came of it into the log, Watch-BluetoothRestore shows that line as a notification
+$global:BluetoothProc = $null
+function Start-BluetoothRestore {
+    if ($global:BluetoothProc) { Show-Note 'Bluetooth' 'Bluetooth уже поднимается, подождите.'; return }
+    if ($null -eq $script:BluetoothSeen) { [void](Update-BluetoothNote) }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$(Get-ModuleFile 'BluetoothHelper')`" -Restore"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $global:BluetoothProc = [System.Diagnostics.Process]::Start($psi)
+    Show-Note 'Bluetooth' 'Поднимаю Bluetooth, это займёт до минуты.'
+}
+
+function Watch-BluetoothRestore {
+    $p = $global:BluetoothProc
+    if (-not $p -or -not $p.HasExited) { return }
+    $global:BluetoothProc = $null
+    $failed = $p.ExitCode -ne 0
+    $p.Dispose()
+    if (-not (Update-BluetoothNote) -and $failed) { Show-Note 'Bluetooth' 'Не удалось поднять Bluetooth: подробности в логе.' 'Warning' }
+}
+
+# A notification when Bluetooth Helper saw the Bluetooth adapter gone for a minute (2026-12-21: after a
 # firmware crash, BTHUSB 17, it usually comes back by itself in seconds; when not - a restart helps)
-function Update-BluetoothNote {
-    $last = Get-LastTagged 'Bluetooth Sleep'
-    if ($null -eq $script:BluetoothSeen) { $script:BluetoothSeen = "$last"; return }   # what was there at start: no notification
-    if ("$last" -eq $script:BluetoothSeen) { return }
+function Get-BluetoothNote([string]$Line) {   # @{ Text; Kind }, $null: not worth a notification
+    $reboot = 'Перезагрузите ноутбук; не поможет - выключите его, отключите зарядку и подержите кнопку питания 30 с.'
+    if ($Line -match '\] Bluetooth не поднялся сам') { return @{ Text = "Bluetooth отвалился, поднять его не удалось. $reboot"; Kind = 'Warning' } }
+    if ($Line -match 'не вернулся за минуту - поднимите') { return @{ Text = 'Bluetooth отвалился и не вернулся за минуту. Меню значка -> Bluetooth Helper -> «Поднять Bluetooth».'; Kind = 'Warning' } }
+    if ($Line -match '\] Поднятие вручную -> не удалось: (.+)$') { return @{ Text = "Bluetooth не поднялся: $($Matches[1]).$(if ($Matches[1] -match 'не появился|перезагрузке') { " $reboot" })"; Kind = 'Warning' } }
+    if ($Line -match '\] Поднятие вручную -> (.+)$') { return @{ Text = "$($Matches[1])."; Kind = 'Info' } }
+    if ($Line -match '\] Автопопытка .* -> Bluetooth снова работает') { return @{ Text = 'Bluetooth отваливался, модуль поднял его сам.'; Kind = 'Info' } }
+    if ($Line -match '\] .*не удалось включить Bluetooth') { return @{ Text = 'Bluetooth не включился: подробности в логе. Попробуйте включить его в быстрых настройках.'; Kind = 'Warning' } }
+    $null
+}
+
+function Update-BluetoothNote {   # $true if a notification was shown
+    $last = Get-LastTagged 'Bluetooth Helper'
+    if ($null -eq $script:BluetoothSeen) { $script:BluetoothSeen = "$last"; return $false }   # what was there at start: no notification
+    if ("$last" -eq $script:BluetoothSeen) { return $false }
     $script:BluetoothSeen = "$last"
-    if ("$last" -match '\] Bluetooth пропал и не вернулся') { Show-Note 'Bluetooth' 'Bluetooth отвалился и не вернулся за минуту. Перезагрузите ноутбук; не поможет - выключите его, отключите зарядку и подержите кнопку питания 30 с.' 'Warning' }
-    elseif ("$last" -match '\] .*не удалось включить Bluetooth за') { Show-Note 'Bluetooth' 'Bluetooth не включился после сна: подробности в логе. Попробуйте включить его в быстрых настройках.' 'Warning' }
+    $n = Get-BluetoothNote "$last"
+    if (-not $n) { return $false }
+    Show-Note 'Bluetooth' $n.Text $n.Kind
+    $true
 }
 
 # -Known: by the states just read in the background, else they are read now
 function Update-Status([switch]$Known) {
     Invoke-Quietly { Update-CopilotNote }
-    Invoke-Quietly { Update-BluetoothNote }
+    Invoke-Quietly { [void](Update-BluetoothNote) }
     $states = if ($Known) { $global:StateCache.States } else { Get-AllStates }
     $problems = @()
     foreach ($one in $Scripts) {
@@ -2708,9 +2817,10 @@ function Add-Separator($Items) { [void]$Items.Add([System.Windows.Forms.ToolStri
 # Glyph by the start of the item's text (first match wins): P pattern, G code point in Segoe Fluent
 # Icons / MDL2 (hashtables: arrays of arrays would be flattened by @())
 $IconRules = @(
-    @{ P = '^G-Helper Energy Saver'; G = -1 }         # drawn: a lightning bolt in a circular arrow (New-EnergyBitmap)
-    @{ P = '^Bluetooth Sleep'; G = 0xE702 }           # Bluetooth
-    @{ P = '^Copilot Blocker'; G = 0xEA18 }           # Shield
+    @{ P = '^G-Helper Auto Mode'; G = -1 }            # drawn: a lightning bolt in a circular arrow (New-EnergyBitmap)
+    @{ P = '^Bluetooth Helper'; G = -3 }              # drawn: the Bluetooth sign on a shield (New-BluetoothShieldBitmap)
+    @{ P = '^Поднять Bluetooth'; G = -2 }             # drawn: the Bluetooth sign in a circular arrow (New-BluetoothBitmap)
+    @{ P = '^Copilot Auto Delete'; G = -4 }           # drawn: a bin with an open slanted frame (New-CopilotBinBitmap)
     @{ P = '^Отчёты'; G = 0xE9F9 }                    # ReportDocument
     @{ P = '^Очистка мусора'; G = 0xEA99 }            # Broom
     @{ P = '^Открыть папку'; G = 0xE838 }             # FolderOpen
@@ -2805,10 +2915,9 @@ function New-GlyphBitmap([int]$Glyph, [System.Drawing.Color]$Color, [int]$Size) 
     ConvertTo-IconBitmap $path $Color $Size
 }
 
-# The Energy Saver icon (no such glyph in the font): a lightning bolt inside a circular arrow that
-# runs counterclockwise with its head at the right, pointing up. Drawn on a 24-unit grid with strokes
-# as thick as those of the font's icons at that size, then sized like every icon
-function New-EnergyBitmap([System.Drawing.Color]$Color, [int]$Size) {
+# A circular arrow, the frame of the two drawn icons: it runs counterclockwise with its head at the right,
+# pointing up. On a 24-unit grid with strokes as thick as those of the font's icons at that size
+function New-ArrowRing {
     $path = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
     $r = 9.0; $c = 12.0; $endDeg = -14.0
     # the ring: from the top (-74 deg) counterclockwise around to the right
@@ -2828,11 +2937,88 @@ function New-EnergyBitmap([System.Drawing.Color]$Color, [int]$Size) {
         [System.Drawing.PointF]::new([float]($ex + 2.7 * $ux), [float]($ey + 2.7 * $uy)),
         [System.Drawing.PointF]::new([float]($ex - 2.7 * $ux), [float]($ey - 2.7 * $uy)),
         [System.Drawing.PointF]::new([float]($ex + 3.8 * $dx), [float]($ey + 3.8 * $dy))))
-    # the bolt
+    ,$path
+}
+
+# The Auto Mode icon (no such glyph in the font): a lightning bolt inside the circular arrow
+function New-EnergyBitmap([System.Drawing.Color]$Color, [int]$Size) {
+    $path = New-ArrowRing
     $bolt = @(@(13.6, 5.8), @(7.9, 13.1), @(11.3, 13.1), @(10.4, 18.2), @(16.1, 10.9), @(12.7, 10.9))
     $path.AddPolygon([System.Drawing.PointF[]]@($bolt | ForEach-Object { [System.Drawing.PointF]::new([float]$_[0], [float]$_[1]) }))
     ConvertTo-IconBitmap $path $Color $Size
 }
+
+# Adds the outline of a line drawn along $Line (a path, disposed) to $Path. The lines are left open, also
+# where they come back to their start: then what they enclose surely stays empty
+function Add-Stroke($Path, $Line, [float]$Width, [switch]$Round) {
+    $pen = [System.Drawing.Pen]::new([System.Drawing.Color]::Black, $Width)
+    if ($Round) {
+        $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round; $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $pen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+    }
+    $Line.Widen($pen)
+    $pen.Dispose()
+    $Path.AddPath($Line, $false)
+    $Line.Dispose()
+}
+
+# A path of straight lines through $Points (pairs of numbers)
+function New-LinePath($Points) {
+    $p = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
+    $p.AddLines([System.Drawing.PointF[]]@($Points | ForEach-Object { [System.Drawing.PointF]::new([float]$_[0], [float]$_[1]) }))
+    ,$p
+}
+
+# The Bluetooth sign in the middle of the 24-unit grid, 10.8 high
+function New-BluetoothSign { ,(New-LinePath @(@(8.7, 9.3), @(15.3, 14.7), @(12.0, 17.4), @(12.0, 6.6), @(15.3, 9.3), @(8.7, 14.7))) }
+
+# The icon of "Поднять Bluetooth" (28.12.2026): the Bluetooth sign inside the circular arrow, mirrored -
+# clockwise, as "restart" is drawn, and not to be taken for the icon of Auto Mode
+function New-BluetoothBitmap([System.Drawing.Color]$Color, [int]$Size) {
+    $path = New-ArrowRing
+    $path.Transform([System.Drawing.Drawing2D.Matrix]::new([float]-1, [float]0, [float]0, [float]1, [float]24, [float]0))
+    Add-Stroke $path (New-BluetoothSign) 1.3
+    ConvertTo-IconBitmap $path $Color $Size
+}
+
+# The icon of Bluetooth Helper (28.12.2026): the Bluetooth sign on a shield
+function New-BluetoothShieldBitmap([System.Drawing.Color]$Color, [int]$Size) {
+    $path = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
+    $shield = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
+    $shield.AddLine([float]12, [float]1.8, [float]21, [float]5)
+    $shield.AddLine([float]21, [float]5, [float]21, [float]11.5)
+    $shield.AddBezier([float]21, [float]11.5, [float]21, [float]17, [float]17.3, [float]20.6, [float]12, [float]22.6)
+    $shield.AddBezier([float]12, [float]22.6, [float]6.7, [float]20.6, [float]3, [float]17, [float]3, [float]11.5)
+    $shield.AddLine([float]3, [float]11.5, [float]3, [float]5)
+    $shield.AddLine([float]3, [float]5, [float]12, [float]1.8)
+    Add-Stroke $path $shield 2.04 -Round   # as thick as the ring of Auto Mode once sized
+    Add-Stroke $path (New-BluetoothSign) 1.4
+    ConvertTo-IconBitmap $path $Color $Size
+}
+
+# The icon of Copilot Auto Delete (28.12.2026): a bin with an open slanted frame, from the author's own
+# sketch. Not the logo of Copilot: that is a trade mark
+function New-CopilotBinBitmap([System.Drawing.Color]$Color, [int]$Size) {
+    $path = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
+    Add-Stroke $path (New-LinePath @(@(2, 5), @(22, 5))) 1.96 -Round   # as thick as the ring of Auto Mode once sized
+    Add-Stroke $path (New-LinePath @(@(8.4, 5), @(8.4, 2.6), @(15.6, 2.6), @(15.6, 5))) 1.96 -Round
+    Add-Stroke $path (New-LinePath @(@(4.4, 5), @(5.4, 22), @(18.6, 22), @(19.6, 5))) 1.96 -Round
+    # thick slanted sides, a thin top and bottom, one half is the other turned round; all go round the same way, so that where they meet stays filled
+    foreach ($part in @(
+        @(@(7.5, 15.5), @(9.5, 15.5), @(13.2, 10.1), @(11.2, 10.1)),
+        @(@(16.5, 11.7), @(14.5, 11.7), @(10.8, 17.1), @(12.8, 17.1)),
+        @(@(11.2, 10.9), @(16.5, 10.9), @(16.5, 10.1), @(11.2, 10.1)),
+        @(@(12.8, 16.3), @(7.5, 16.3), @(7.5, 17.1), @(12.8, 17.1)))) {
+        $path.AddPolygon([System.Drawing.PointF[]]@($part | ForEach-Object { [System.Drawing.PointF]::new([float]$_[0], [float]$_[1]) }))
+    }
+    ConvertTo-IconBitmap $path $Color $Size
+}
+
+# Size of the icons at 100% scaling: 22 in the menus (16 and 20 looked small, 24 too big, 28.12.2026), 20 on the
+# buttons. The tray icon keeps the size Windows asks for
+function Get-ScaledSize([int]$Size) { [int][Math]::Round($Size * [Math]::Max(1.0, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width / 16.0)) }
+function Get-MenuIconSize { Get-ScaledSize 22 }
+function Get-ButtonIconSize { Get-ScaledSize 20 }
 
 # Icons drawn once and kept: glyph|colour|size -> bitmap (2026-12-09: every build drew them anew and
 # the old ones were never freed)
@@ -2840,7 +3026,13 @@ $IconCache = @{}
 function Get-CachedIcon([int]$Glyph, [System.Drawing.Color]$Color, [int]$Size) {
     $key = "$Glyph|$($Color.ToArgb())|$Size"
     if (-not $IconCache.ContainsKey($key)) {
-        $IconCache[$key] = if ($Glyph -eq -1) { New-EnergyBitmap $Color $Size } else { New-GlyphBitmap $Glyph $Color $Size }
+        $IconCache[$key] = switch ($Glyph) {
+            -1 { New-EnergyBitmap $Color $Size }
+            -2 { New-BluetoothBitmap $Color $Size }
+            -3 { New-BluetoothShieldBitmap $Color $Size }
+            -4 { New-CopilotBinBitmap $Color $Size }
+            default { New-GlyphBitmap $Glyph $Color $Size }
+        }
     }
     $IconCache[$key]
 }
@@ -2905,6 +3097,10 @@ function Add-ScriptItems($items, $one, [string]$state, $tail) {
         }
     }
     Add-Separator $items
+    if ($one.Id -eq 'BluetoothHelper') {   # also when the module is off or not installed
+        [void](Add-Item $items 'Поднять Bluetooth' { Invoke-Safely { Start-BluetoothRestore } } $null $hasFile)
+        Add-Separator $items
+    }
     if ($SettingDefs.ContainsKey($one.Id)) {
         [void](Add-Item $items 'Настройки...' { $t = $this.Tag; Invoke-Safely { Edit-ScriptSettings $t } } $one $hasFile)
     }
@@ -3005,7 +3201,7 @@ function Build-Menu([switch]$Warm) {
     Add-Separator $Menu.Items
     [void](Add-Item $Menu.Items 'Закрыть утилиту' { Exit-Tray 'Закрыта из меню' })   # the one line of closing
     $itemsMs = $clock.ElapsedMilliseconds - $statesMs - $logMs
-    $iconSize = [Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)
+    $iconSize = Get-MenuIconSize
     $Menu.ImageScalingSize = [System.Drawing.Size]::new($iconSize, $iconSize)
     try { Set-MenuIcons $Menu.Items $iconSize } catch { Write-TrayLog "Иконки меню не нарисовались: $_" }   # the menu works without them
     $iconsMs = $clock.ElapsedMilliseconds - $statesMs - $logMs - $itemsMs
@@ -3013,6 +3209,24 @@ function Build-Menu([switch]$Warm) {
     $themeMs = $clock.ElapsedMilliseconds - $statesMs - $logMs - $itemsMs - $iconsMs
     # by stages (2026-12-09.2), to see what makes it slow
     if (-not $Warm -and $clock.ElapsedMilliseconds -ge 250) { Write-TrayLog "Меню строилось $($clock.ElapsedMilliseconds) мс: состояния $statesMs, лог $logMs, пункты $itemsMs, иконки $iconsMs, тема $themeMs (кэш иконок: $($IconCache.Count); последняя проверка состояний: процессы $($global:StateCache.ProcsMs), Планировщик $($global:StateCache.TasksMs)): медленно" }
+}
+
+# The windows of the utility open now (the menu is not one of them)
+function Get-OpenWindows { [System.Windows.Forms.Application]::OpenForms | Where-Object { $_.Visible } }
+
+# Was the laptop asleep since the last look: called every 5 s, a gap of 30 s and more by the clock
+$global:LastTick = Get-Date   # $global: - the timer uses it
+function Test-WokeUp([DateTime]$Now) {
+    $gap = ($Now - $global:LastTick).TotalSeconds
+    $global:LastTick = $Now
+    $gap -ge 30
+}
+
+# The menu is built once right after a wake: the first build then is slow (26.12.2026: 437 ms), now it is
+# not the one the user waits for. It is built anew at every opening all the same
+function Update-MenuAfterSleep {
+    if ($Menu.Visible -or @(Get-OpenWindows).Count) { return }
+    Build-Menu -Warm
 }
 
 # ---------- run ----------
@@ -3036,7 +3250,7 @@ $Menu.add_Opening({
     # one window of the utility at a time: while one is open the menu does not open, the window comes
     # up and a notification says to close it first (windows opened from inside a window, like "?", are
     # fine: they belong to it)
-    $open = @([System.Windows.Forms.Application]::OpenForms | Where-Object { $_.Visible })
+    $open = @(Get-OpenWindows)
     if ($open.Count) {
         $e.Cancel = $true
         $w = $open[$open.Count - 1]
@@ -3066,7 +3280,7 @@ $ReportTimer.add_Tick({
 # whether Reports.ps1 has ended (then its error goes into the log, the log window shows the new lines)
 $ReportWatch = New-Object System.Windows.Forms.Timer
 $ReportWatch.Interval = 500
-$ReportWatch.add_Tick({ Invoke-Quietly { Watch-ReportUpdate } })
+$ReportWatch.add_Tick({ Invoke-Quietly { Watch-ReportUpdate }; Invoke-Quietly { Watch-BluetoothRestore } })
 $StatusTimer = New-Object System.Windows.Forms.Timer
 $StatusTimer.Interval = 60000
 $StatusTimer.add_Tick({ Invoke-Quietly { Start-StateRefresh } })   # then Watch-StateRefresh: Update-Status
@@ -3078,7 +3292,8 @@ $StateWatch.add_Tick({ Invoke-Quietly { Watch-StateRefresh } })
 $ParentTimer = New-Object System.Windows.Forms.Timer
 $ParentTimer.Interval = 5000
 $ParentTimer.add_Tick({
-    if ($Parent -and $Parent.Name -eq 'conhost' -and -not (Test-ParentAlive $Parent)) { Exit-Tray 'Закрыта: задача остановлена (её conhost завершён)' }
+    if ($Parent -and $Parent.Name -eq 'conhost' -and -not (Test-ParentAlive $Parent)) { Exit-Tray 'Закрыта: задача остановлена (её conhost завершён)'; return }
+    if (Test-WokeUp (Get-Date)) { Invoke-Quietly { Update-MenuAfterSleep } }
 })
 
 # The menu is built once before the icon shows up (2026-12-09.5): the first build draws all icons,

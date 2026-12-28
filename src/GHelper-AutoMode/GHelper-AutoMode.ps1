@@ -1,6 +1,7 @@
-﻿# GHelper-EnergySaver.ps1 - version 2026-12-23.2
+﻿# GHelper-AutoMode.ps1 - version 2026-12-28.13
+# Module "G-Helper Auto Mode" of Laptop Helper Toolkit (until 28.12.2026 "G-Helper Energy Saver").
 # Windows Energy Saver lowers the G-Helper mode and the screen brightness by one step
-# (Modes in section EnergySaver of settings.psd1 in the main folder; the defaults are below):
+# (Modes in section AutoMode of settings.psd1 in the main folder; the defaults are below):
 #   plugged in: OFF -> Turbo, 100%      ON -> Balanced, 75%
 #   on battery: OFF -> Balanced, 75%    ON -> Silent, 50%
 # Both are set when the power source changes and when Energy Saver is toggled;
@@ -13,8 +14,8 @@
 # Requires Windows PowerShell 5.1 (powershell.exe).
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-23.2'
-$LogTag = 'Energy Saver'
+$Version = '2026-12-28.13'
+$LogTag = 'Auto Mode'
 # The log and the settings, the same for all modules: Common\Common.ps1 in the main folder. Without it,
 # or with one of another version (an update not copied whole), this module says so in the log and ends
 $CommonVersion = $null
@@ -30,7 +31,7 @@ if ($CommonVersion -ne $Version) {
 trap { Write-Log "ОШИБКА: $_"; exit 1 }
 
 # Only one copy: a manual test run next to the scheduled task would do every action twice
-$mutex = New-Object Threading.Mutex $false, 'Local\GHelper-EnergySaver'
+$mutex = New-Object Threading.Mutex $false, 'Local\GHelper-AutoMode'
 try { $single = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $single = $true }
 if (-not $single) { Write-Log 'Уже запущена другая копия, эта закрывается'; exit 0 }
 
@@ -288,7 +289,7 @@ $GHelperModes = @{
     Silent   = @{ Id = 2; Key = 0x7F }   # F16
 }
 # Power source -> Energy Saver state -> G-Helper mode and screen brightness (%). Defaults; Modes in
-# section EnergySaver of settings.psd1 in the main folder overrides them
+# section AutoMode of settings.psd1 in the main folder overrides them
 $DefaultModes = @{
     AC      = @{ $false = 'Turbo',    100; $true = 'Balanced', 75 }
     Battery = @{ $false = 'Balanced', 75;  $true = 'Silent',   50 }
@@ -306,7 +307,7 @@ function Test-Modes($M) {
     }
     $true
 }
-$SettingsRead = Read-ModuleSettings 'EnergySaver' @{ Modes = $DefaultModes }
+$SettingsRead = Read-ModuleSettings 'AutoMode' @{ Modes = $DefaultModes }
 $Modes = $SettingsRead.Values.Modes
 if (-not (Test-Modes $Modes)) { $Modes = $DefaultModes; $SettingsRead.Note = 'settings.psd1: Modes - не полная таблица режимов и яркости, взяты значения по умолчанию' }
 $session = $null   # power source of the current session ($null: not started yet)
@@ -314,10 +315,10 @@ $handled = $null   # Energy Saver state already handled in this session ($null: 
 $waited  = $false  # the mode had to wait for unlock
 
 [EnergySaverWatch]::Start()
-Write-RunningFile 'EnergySaver'
+Write-RunningFile 'AutoMode'
 Write-Log "Запущен (версия $Version)"
 # a line when Windows shuts down or the user signs out (2026-12-13): the process is ended then
-try { [SessionEndLog]::Start($LogFile, '[Energy Saver] ', 'Остановлен: Windows выключается или перезагружается', 'Остановлен: выход из учётной записи') } catch { }
+try { [SessionEndLog]::Start($LogFile, '[Auto Mode] ', 'Остановлен: Windows выключается или перезагружается', 'Остановлен: выход из учётной записи') } catch { }
 if ($SettingsRead.Note) { Write-Log $SettingsRead.Note }
 
 while ($true) {
