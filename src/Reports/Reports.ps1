@@ -1,4 +1,4 @@
-﻿# Reports.ps1 - version 2026-12-28.13
+﻿# Reports.ps1 - version 2026-12-29.6
 # Module "Отчёты" of Laptop Helper Toolkit (ASUS TUF A17 FA706QM): ONE log for everything. The utility
 # writes its own lines there ([Утилита]); this script adds the events of Windows that matter for this
 # laptop:
@@ -44,7 +44,7 @@
 param([switch]$Open)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-28.13'
+$Version = '2026-12-29.6'
 $LogTag = 'Отчёты'
 # The log and the settings, the same for all modules: Common\Common.ps1 in the main folder. Without it,
 # or with one of another version (an update not copied whole), this module says so in the log and ends

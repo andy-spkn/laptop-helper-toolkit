@@ -1,4 +1,4 @@
-﻿# GHelper-AutoMode.ps1 - version 2026-12-28.13
+﻿# GHelper-AutoMode.ps1 - version 2026-12-29.6
 # Module "G-Helper Auto Mode" of Laptop Helper Toolkit (until 28.12.2026 "G-Helper Energy Saver").
 # Windows Energy Saver lowers the G-Helper mode and the screen brightness by one step
 # (Modes in section AutoMode of settings.psd1 in the main folder; the defaults are below):
@@ -14,8 +14,8 @@
 # Requires Windows PowerShell 5.1 (powershell.exe).
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-28.13'
-$LogTag = 'Auto Mode'
+$Version = '2026-12-29.6'
+$LogTag = 'G-Helper Auto Mode'
 # The log and the settings, the same for all modules: Common\Common.ps1 in the main folder. Without it,
 # or with one of another version (an update not copied whole), this module says so in the log and ends
 $CommonVersion = $null
@@ -318,7 +318,7 @@ $waited  = $false  # the mode had to wait for unlock
 Write-RunningFile 'AutoMode'
 Write-Log "Запущен (версия $Version)"
 # a line when Windows shuts down or the user signs out (2026-12-13): the process is ended then
-try { [SessionEndLog]::Start($LogFile, '[Auto Mode] ', 'Остановлен: Windows выключается или перезагружается', 'Остановлен: выход из учётной записи') } catch { }
+try { [SessionEndLog]::Start($LogFile, "[$LogTag] ", 'Остановлен: Windows выключается или перезагружается', 'Остановлен: выход из учётной записи') } catch { }
 if ($SettingsRead.Note) { Write-Log $SettingsRead.Note }
 
 while ($true) {

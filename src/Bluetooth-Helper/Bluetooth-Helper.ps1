@@ -1,4 +1,4 @@
-﻿# Bluetooth-Helper.ps1 - version 2026-12-28.13
+﻿# Bluetooth-Helper.ps1 - version 2026-12-29.6
 # Module "Bluetooth Helper" of Laptop Helper Toolkit (until 28.12.2026 "Bluetooth Sleep"). Two things:
 # Bluetooth is off while the laptop sleeps, and it is brought back after the adapter drops out.
 # 1. Sleep. The built-in Bluetooth (MediaTek MT7921 on the
@@ -25,7 +25,7 @@
 param([switch]$Restore)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-28.13'
+$Version = '2026-12-29.6'
 $LogTag = 'Bluetooth Helper'
 # The log and the settings, the same for all modules: Common\Common.ps1 in the main folder. Without it,
 # or with one of another version (an update not copied whole), this module says so in the log and ends

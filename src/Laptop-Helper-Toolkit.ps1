@@ -1,4 +1,4 @@
-﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-28.13
+﻿# Laptop-Helper-Toolkit.ps1 - version 2026-12-29.6
 # "Laptop Helper Toolkit": tray icon with the laptop's tools (ASUS TUF A17 FA706QM) in one menu (right or
 # left click):
 #   - "G-Helper Auto Mode": state of its task (it runs at logon), its last line in the log, on/off,
@@ -11,7 +11,7 @@
 #     notification when it did); "Проверить сейчас", the time of the last check, on/off, its settings
 #     (saving the period re-registers the task);
 #   - "Отчёты": ONE log for everything, in time order - the lines of this utility ([Утилита]), of
-#     Auto Mode ([Auto Mode]), of the cleanup ([Очистка]) and the events of Windows that the module
+#     Auto Mode ([G-Helper Auto Mode]), of the cleanup ([Очистка]) and the events of Windows that the module
 #     Reports adds (crashes, blue screens, hardware, Bluetooth and Wi-Fi, power, program crashes);
 #     opened in a window with "Обновить", "Очистить лог" and Notepad; "Очистить лог..." in the menu
 #     too. The events are added when the log is opened and once an hour. No module has a log of its own;
@@ -53,7 +53,7 @@
 param([switch]$Install, [switch]$Uninstall, [switch]$Launch, [switch]$Pause)
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-28.13'
+$Version = '2026-12-29.6'
 $Dir = $PSScriptRoot
 $TrayPath = $PSCommandPath
 $AppName = 'Laptop Helper Toolkit'
@@ -86,7 +86,7 @@ $LogTag = 'Утилита'
 # The scripts with a task at logon: menu name, task, module, its tag in the one log, run level for a new task
 $Scripts = @(
     @{ Id = 'AutoMode'; Name = 'G-Helper Auto Mode'; Short = 'G-Helper Auto Mode'; Task = 'GHelper Auto Mode'
-       File = 'GHelper-AutoMode.ps1'; LogTag = 'Auto Mode'; RunLevel = 'Highest' }
+       File = 'GHelper-AutoMode.ps1'; LogTag = 'G-Helper Auto Mode'; RunLevel = 'Highest' }
     @{ Id = 'BluetoothHelper'; Name = 'Bluetooth Helper'; Short = 'Bluetooth Helper'; Task = 'Bluetooth Helper'
        File = 'Bluetooth-Helper.ps1'; LogTag = 'Bluetooth Helper'; RunLevel = 'Highest'
        Exclude = ' -Restore\b' }   # "Поднять Bluetooth": the same file run once, not the module at work
@@ -924,7 +924,7 @@ function Remove-Script($S) {
     Unregister-ScheduledTask -TaskName $S.Task -Confirm:$false
 }
 
-# The last line of the one log with this tag ("[Auto Mode]"), from its last 256 KB; $null if none
+# The last line of the one log with this tag ("[G-Helper Auto Mode]"), from its last 256 KB; $null if none
 # The end of the log as lines. Build-Menu reads it once per build (2026-12-09: each module read and
 # split up to 256 KB of the log on its own, the menu got slower as the log grew, up to 831 ms)
 function Get-LogTailLines {
@@ -1824,6 +1824,12 @@ namespace LaptopHelper
             c.HandleCreated += delegate(object s, EventArgs e) { SetCorners(((Control)s).Handle, preference); };
         }
 
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+
+        // Over all other windows, the taskbar too, without taking the focus, the place or the size
+        // (HWND_TOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+        public static void ToTop(Control c) { if (c.IsHandleCreated) SetWindowPos(c.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13); }
+
         static void SetCorners(IntPtr hwnd, int preference)
         {
             int v = preference;
@@ -2636,7 +2642,9 @@ function Get-LastLineStart([string]$Text) { $Text.LastIndexOf("`n") + 1 }
 
 function Set-ReportBox($Box) {
     $Box.Text = Get-ReportText
-    $Box.SelectionStart = Get-LastLineStart $Box.Text
+    # not SelectionStart: that keeps the length of the selection, and a box selects everything when it first
+    # gets the focus - the last line stayed selected and its end was shown (29.12.2026)
+    $Box.Select((Get-LastLineStart $Box.Text), 0)
     $Box.ScrollToCaret()
 }
 
@@ -2819,7 +2827,7 @@ function Add-Separator($Items) { [void]$Items.Add([System.Windows.Forms.ToolStri
 $IconRules = @(
     @{ P = '^G-Helper Auto Mode'; G = -1 }            # drawn: a lightning bolt in a circular arrow (New-EnergyBitmap)
     @{ P = '^Bluetooth Helper'; G = -3 }              # drawn: the Bluetooth sign on a shield (New-BluetoothShieldBitmap)
-    @{ P = '^Поднять Bluetooth'; G = -2 }             # drawn: the Bluetooth sign in a circular arrow (New-BluetoothBitmap)
+    @{ P = '^Поднять Bluetooth'; G = -2 }             # drawn: the Bluetooth sign in the Refresh arrow (New-BluetoothBitmap)
     @{ P = '^Copilot Auto Delete'; G = -4 }           # drawn: a bin with an open slanted frame (New-CopilotBinBitmap)
     @{ P = '^Отчёты'; G = 0xE9F9 }                    # ReportDocument
     @{ P = '^Очистка мусора'; G = 0xEA99 }            # Broom
@@ -2829,13 +2837,13 @@ $IconRules = @(
     @{ P = '^Закрыть утилиту'; G = 0xE7E8 }           # PowerButton
     @{ P = '^Нет файла|: нет файла'; G = 0xE783 }     # Error
     @{ P = '^Перезапустить$'; G = 0xE72C }            # Refresh
-    @{ P = '^(Запустить|Включить)'; G = 0xE768 }      # Play
-    @{ P = '^Выключить'; G = 0xE71A }                 # Stop
+    @{ P = '^(Запустить|Включить)'; G = -5 }          # drawn: Play in a circle (New-CircleBitmap)
+    @{ P = '^Выключить'; G = -6 }                     # drawn: Stop in a circle (New-CircleBitmap)
     @{ P = '^Установить'; G = 0xE896 }                # Download
     @{ P = '^(Удалить|Очистить)'; G = 0xE74D }        # Delete
     @{ P = '^Лог'; G = 0xE81C }                       # History
     @{ P = '^(Последняя запись|Последняя проверка|Проверка при входе)'; G = 0xE823 }   # Recent (clock)
-    @{ P = '^Проверить сейчас'; G = 0xE768 }          # Play
+    @{ P = '^Проверить сейчас'; G = -5 }              # Play in a circle
     @{ P = '^Посчитать'; G = 0xE8EF }                 # Calculator
     @{ P = '^Старые компоненты'; G = 0xE7B8 }         # Package
     @{ P = '^Открыть «Очистку'; G = 0xEDA2 }          # HardDrive
@@ -2886,14 +2894,19 @@ function Get-IconColor([string]$State) {
 # size - the longer side $IconFill of the icon - centred and moved to whole pixels
 $IconFill = 0.875
 
+# Free pixels before an icon $Length long in a square of $Size
+function Get-IconEdge([int]$Size, [double]$Length) { [Math]::Floor(($Size - $Length) / 2 + 0.5) }
+
 # An outline as a crisp icon: scaled and centred as above, filled with anti-aliasing with pixel edges
 # on whole coordinates. Disposes the path
 function ConvertTo-IconBitmap($Path, [System.Drawing.Color]$Color, [int]$Size) {
     $b = $Path.GetBounds()
     if ($b.Width -le 0 -or $b.Height -le 0) { $Path.Dispose(); return $null }
     $scale = [Math]::Round($Size * $IconFill) / [Math]::Max($b.Width, $b.Height)
-    $dx = [Math]::Round(($Size - $b.Width * $scale) / 2 - $b.X * $scale)
-    $dy = [Math]::Round(($Size - $b.Height * $scale) / 2 - $b.Y * $scale)
+    # the edge of the icon on a whole pixel, not the shift: with the shift rounded the icons of one size stood
+    # up to a pixel apart (29.12.2026)
+    $dx = (Get-IconEdge $Size ($b.Width * $scale)) - $b.X * $scale
+    $dy = (Get-IconEdge $Size ($b.Height * $scale)) - $b.Y * $scale
     $Path.Transform([System.Drawing.Drawing2D.Matrix]::new([float]$scale, 0, 0, [float]$scale, [float]$dx, [float]$dy))
     $bmp = [System.Drawing.Bitmap]::new($Size, $Size)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -2915,7 +2928,7 @@ function New-GlyphBitmap([int]$Glyph, [System.Drawing.Color]$Color, [int]$Size) 
     ConvertTo-IconBitmap $path $Color $Size
 }
 
-# A circular arrow, the frame of the two drawn icons: it runs counterclockwise with its head at the right,
+# A circular arrow, the frame of the Auto Mode icon: it runs counterclockwise with its head at the right,
 # pointing up. On a 24-unit grid with strokes as thick as those of the font's icons at that size
 function New-ArrowRing {
     $path = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
@@ -2972,12 +2985,17 @@ function New-LinePath($Points) {
 # The Bluetooth sign in the middle of the 24-unit grid, 10.8 high
 function New-BluetoothSign { ,(New-LinePath @(@(8.7, 9.3), @(15.3, 14.7), @(12.0, 17.4), @(12.0, 6.6), @(15.3, 9.3), @(8.7, 14.7))) }
 
-# The icon of "Поднять Bluetooth" (28.12.2026): the Bluetooth sign inside the circular arrow, mirrored -
-# clockwise, as "restart" is drawn, and not to be taken for the icon of Auto Mode
+# The icon of "Поднять Bluetooth": the Bluetooth sign inside a clockwise arrow, drawn as the Refresh icon of
+# the font beside it: the same size and thickness (the ring of Auto Mode was too thick there, 29.12.2026)
 function New-BluetoothBitmap([System.Drawing.Color]$Color, [int]$Size) {
-    $path = New-ArrowRing
-    $path.Transform([System.Drawing.Drawing2D.Matrix]::new([float]-1, [float]0, [float]0, [float]1, [float]24, [float]0))
-    Add-Stroke $path (New-BluetoothSign) 1.3
+    $path = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
+    $ring = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
+    $ring.AddArc([float]2.6, [float]2.6, [float]18.8, [float]18.8, [float]0, [float]333)
+    Add-Stroke $path $ring 1.2 -Round
+    Add-Stroke $path (New-LinePath @(@(20.4, 3.2), @(20.4, 7.7), @(15.9, 7.7))) 1.2 -Round
+    $sign = New-BluetoothSign
+    $sign.Transform([System.Drawing.Drawing2D.Matrix]::new([float]0.9, [float]0, [float]0, [float]0.9, [float]1.2, [float]1.2))
+    Add-Stroke $path $sign 1.2 -Round
     ConvertTo-IconBitmap $path $Color $Size
 }
 
@@ -3014,6 +3032,17 @@ function New-CopilotBinBitmap([System.Drawing.Color]$Color, [int]$Size) {
     ConvertTo-IconBitmap $path $Color $Size
 }
 
+# Play or Stop inside a circle (29.12.2026), outlines as thick as those of the font's icons beside them
+function New-CircleBitmap([string]$Sign, [System.Drawing.Color]$Color, [int]$Size) {
+    $path = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
+    $ring = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
+    $ring.AddArc([float]2.6, [float]2.6, [float]18.8, [float]18.8, [float]0, [float]360)
+    Add-Stroke $path $ring 1.2 -Round
+    $points = if ($Sign -eq 'Play') { @(@(9.8, 7.8), @(16.8, 12), @(9.8, 16.2), @(9.8, 7.8)) } else { @(@(8.8, 8.8), @(15.2, 8.8), @(15.2, 15.2), @(8.8, 15.2), @(8.8, 8.8)) }
+    Add-Stroke $path (New-LinePath $points) 1.2 -Round
+    ConvertTo-IconBitmap $path $Color $Size
+}
+
 # Size of the icons at 100% scaling: 22 in the menus (16 and 20 looked small, 24 too big, 28.12.2026), 20 on the
 # buttons. The tray icon keeps the size Windows asks for
 function Get-ScaledSize([int]$Size) { [int][Math]::Round($Size * [Math]::Max(1.0, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width / 16.0)) }
@@ -3031,6 +3060,8 @@ function Get-CachedIcon([int]$Glyph, [System.Drawing.Color]$Color, [int]$Size) {
             -2 { New-BluetoothBitmap $Color $Size }
             -3 { New-BluetoothShieldBitmap $Color $Size }
             -4 { New-CopilotBinBitmap $Color $Size }
+            -5 { New-CircleBitmap 'Play' $Color $Size }
+            -6 { New-CircleBitmap 'Stop' $Color $Size }
             default { New-GlyphBitmap $Glyph $Color $Size }
         }
     }
@@ -3214,6 +3245,30 @@ function Build-Menu([switch]$Warm) {
 # The windows of the utility open now (the menu is not one of them)
 function Get-OpenWindows { [System.Windows.Forms.Application]::OpenForms | Where-Object { $_.Visible } }
 
+# One coordinate of the menu so that it stays between From and To (the screen without the taskbar)
+function Get-FitPosition([int]$At, [int]$Size, [int]$From, [int]$To, [int]$Gap) {
+    [Math]::Max($From, [Math]::Min($At, $To - $Size - $Gap))
+}
+
+# WinForms puts the menu of a tray icon at the pointer, over the taskbar; when the taskbar came up over
+# it, the last item was hidden (29.12.2026). So: beside the taskbar, not over it
+function Move-MenuIntoView($Size) {
+    $area = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position).WorkingArea
+    $at = $Menu.Location
+    $x = Get-FitPosition $at.X $Size.Width $area.Left $area.Right 0
+    $y = Get-FitPosition $at.Y $Size.Height $area.Top $area.Bottom 4
+    if ($x -ne $at.X -or $y -ne $at.Y) { $Menu.Location = [System.Drawing.Point]::new($x, $y) }
+}
+
+# Brings an open window to the front with the focus, also when it is minimized
+function Show-OpenWindow($Window) {
+    try {
+        if ("$($Window.WindowState)" -eq 'Minimized') { $Window.WindowState = 'Normal' }
+        $Window.BringToFront()
+        $Window.Activate()
+    } catch { }
+}
+
 # Was the laptop asleep since the last look: called every 5 s, a gap of 30 s and more by the clock
 $global:LastTick = Get-Date   # $global: - the timer uses it
 function Test-WokeUp([DateTime]$Now) {
@@ -3247,21 +3302,21 @@ $Menu.ShowItemToolTips = $false   # tooltips of the items showed up behind the m
 $Tray.ContextMenuStrip = $Menu
 $Menu.add_Opening({
     $e = $_
-    # one window of the utility at a time: while one is open the menu does not open, the window comes
-    # up and a notification says to close it first (windows opened from inside a window, like "?", are
-    # fine: they belong to it)
+    # one window of the utility at a time: while one is open the menu does not open, the window comes up
+    # instead (windows opened from inside a window, like "?", are fine: they belong to it)
     $open = @(Get-OpenWindows)
     if ($open.Count) {
         $e.Cancel = $true
-        $w = $open[$open.Count - 1]
-        try { $w.Activate(); $w.BringToFront() } catch { }
-        Show-Note $AppName "Сначала закройте окно «$($w.Text)»" 'Warning'
+        Show-OpenWindow $open[$open.Count - 1]
         return
     }
     Invoke-Safely { Build-Menu }
     Invoke-Quietly { Start-StateRefresh }   # what changed since then is corrected in the open menu
     $e.Cancel = $Menu.Items.Count -eq 0
+    if (-not $e.Cancel) { Invoke-Quietly { Move-MenuIntoView $Menu.GetPreferredSize([System.Drawing.Size]::Empty) } }
 })
+# Once more by its real size and place, when it is on the screen
+$Menu.add_Opened({ Invoke-Quietly { Move-MenuIntoView $Menu.Size; [LaptopHelper.Native]::ToTop($Menu) } })
 # Left click opens the menu too (NotifyIcon does that only on the right click)
 $Tray.add_MouseUp({
     if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Left) {

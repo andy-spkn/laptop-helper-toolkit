@@ -1,4 +1,4 @@
-﻿# Copilot-AutoDelete.ps1 - version 2026-12-28.13
+﻿# Copilot-AutoDelete.ps1 - version 2026-12-29.6
 # Module "Copilot Auto Delete" of Laptop Helper Toolkit (until 28.12.2026 "Copilot Blocker"): Windows 11 Home installs the Copilot app again by
 # itself after it was removed (05.12.2026). Home has no AppLocker and the policy "Remove Microsoft
 # Copilot app" removes it only once, so this script removes it every time it finds it. One check per
@@ -17,7 +17,7 @@
 # of settings.psd1 in the main folder. Windows PowerShell 5.1.
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-28.13'
+$Version = '2026-12-29.6'
 
 $LogTag = 'Copilot Auto Delete'
 # The log and the settings, the same for all modules: Common\Common.ps1 in the main folder. Without it,
